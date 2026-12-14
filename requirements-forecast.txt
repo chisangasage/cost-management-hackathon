@@ -1,0 +1,5 @@
+chronos-forecasting==2.3.2
+huggingface-hub==2.6.0
+pandas==2.3.3
+torch==2.12.0
+transformers==5.27.0
