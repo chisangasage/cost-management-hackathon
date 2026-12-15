@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select, text
@@ -21,16 +21,27 @@ from backend.schemas import BudgetInput, ImportInput
 from backend.renewals import router as renewal_router
 from backend.subscription_records import can_edit
 from backend.subscriptions import router as subscription_router
+from backend.microsoft365 import router as microsoft365_router
+from backend.directory import router as directory_router
+from backend.renewal_advisor import router as advisor_router
+from backend.assistant import router as assistant_router
+from backend import auth
 
 app = FastAPI(title="The Zig Resource Intelligence", version="0.1.0")
+app.middleware("http")(auth.middleware)  # added before CORS so CORS wraps its 401/403 replies
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+app.include_router(auth.router)
 app.include_router(subscription_router)
+app.include_router(microsoft365_router)
+app.include_router(directory_router)
+app.include_router(advisor_router)
+app.include_router(assistant_router)
 app.include_router(renewal_router)
 app.include_router(deployment_estimates_router)
 app.include_router(predictive_scans_router)
@@ -57,9 +68,10 @@ def ready(db: Session = Depends(get_db)):
 
 
 @app.get("/meta")
-def meta(db: Session = Depends(get_db)):
+def meta(request: Request, db: Session = Depends(get_db)):
     latest = latest_date(db)
-    return {"data_mode": DATA_MODE, "can_edit": can_edit(), "latest_cost_date": latest.isoformat() if latest else None, "providers": db.scalars(select(Provider.name).order_by(Provider.name)).all(), "currencies": db.scalars(select(ChargeLine.currency).distinct().order_by(ChargeLine.currency)).all()}
+    user = auth.current_user(request)
+    return {"data_mode": DATA_MODE, "can_edit": can_edit(user), "role": user.role, "auth_mode": auth.mode(), "latest_cost_date": latest.isoformat() if latest else None, "providers": db.scalars(select(Provider.name).order_by(Provider.name)).all(), "currencies": db.scalars(select(ChargeLine.currency).distinct().order_by(ChargeLine.currency)).all()}
 
 
 @app.get("/costs/summary")

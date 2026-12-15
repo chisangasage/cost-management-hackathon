@@ -1,123 +1,129 @@
-import { useCallback, useEffect, useState } from 'react'
-import { ArrowLeft, ArrowUpRight, Bell, Boxes, CircleAlert, Cloud, LayoutDashboard, Moon, Plus, Radar, RefreshCw, Sparkles, Sun, Wallet } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { useLiveQuery } from '@tanstack/react-db'
+import { ArrowLeft, ArrowUpRight, CircleAlert, Plus, RefreshCw, Wallet } from 'lucide-react'
+import { AppSidebar, navigation, type ThemeChoice } from '@/components/app-sidebar'
+import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar'
+import { Toaster, toast } from '@/components/ui/toast'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { queryClient, refreshSubscriptions, subscriptions, upsertSubscription } from '@/lib/data'
 import { CloudView, Roadmap } from './features/cloud/CloudSpend'
 import { PredictiveAnalytics } from './features/cloud/PredictiveAnalytics'
 import { Overview } from './features/costs/CostDashboard'
 import { Register, SubscriptionDetails, SubscriptionDialog } from './features/register/SubscriptionRegister'
 import { Renewals } from './features/renewals/Renewals'
+import { Ask } from './features/ask/Ask'
 import { api, type AuditEvent, type Meta, type Subscription } from './subscriptions'
 
-const navigation = [
-  { id: 'overview', text: 'Overview', icon: LayoutDashboard },
-  { id: 'subscriptions', text: 'Subscriptions', icon: Boxes },
-  { id: 'renewals', text: 'Renewals', icon: Bell },
-  { id: 'cloud', text: 'Cloud spend', icon: Cloud },
-  { id: 'predictive-analytics', text: 'Predictive Analytics', icon: Radar },
-  { id: 'coming-soon', text: 'Coming soon', icon: Sparkles },
-]
-type Workspace = { meta: Meta; rows: Subscription[]; inbox: AuditEvent[] }
-
-const getRoute = () => window.location.hash.slice(1) || 'overview'
+// Old links (#subscriptions/12, #cloud) now live under the Spend page's tabs.
+const legacy = (route: string) => route.startsWith('subscriptions') || route === 'cloud' ? `spend/${route}` : route
+const getRoute = () => legacy(window.location.hash.slice(1) || 'overview')
+const storedTheme = (): ThemeChoice => {
+  const saved = localStorage.getItem('zigos-theme')
+  return saved === 'light' || saved === 'dark' ? saved : 'system'
+}
+const resolveTheme = (choice: ThemeChoice) => choice === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : choice
 
 export default function App() {
+  return <QueryClientProvider client={queryClient}>
+    <TooltipProvider>
+      <Toaster>
+        <Workspace />
+      </Toaster>
+    </TooltipProvider>
+  </QueryClientProvider>
+}
+
+function Workspace() {
   const [route, setRoute] = useState(getRoute)
-  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme ?? 'light')
-  const [workspace, setWorkspace] = useState<Workspace | null>(null)
-  const [error, setError] = useState('')
+  const [theme, setTheme] = useState<ThemeChoice>(storedTheme)
   const [flagged, setFlagged] = useState(false)
   const [form, setForm] = useState<{ row: Subscription | null } | null>(null)
-  const [message, setMessage] = useState('')
-  const [refreshing, setRefreshing] = useState(false)
+  const meta = useQuery({ queryKey: ['meta'], queryFn: () => api<Meta>('/meta') })
+  const inbox = useQuery({ queryKey: ['inbox'], queryFn: () => api<AuditEvent[]>('/renewals/inbox') })
+  const { data: rows = [], isLoading } = useLiveQuery(q => q.from({ row: subscriptions }).orderBy(({ row }) => row.name))
 
-  const refresh = useCallback(async () => {
-    setRefreshing(true); setError('')
-    try {
-      const [meta, rows, inbox] = await Promise.all([api<Meta>('/meta'), api<Subscription[]>('/subscriptions'), api<AuditEvent[]>('/renewals/inbox')])
-      setWorkspace({ meta, rows, inbox })
-    } catch (err) { setError((err as Error).message) }
-    finally { setRefreshing(false) }
-  }, [])
-  useEffect(() => { void refresh() }, [refresh])
   useEffect(() => {
-    const update = () => { setRoute(getRoute()); window.scrollTo(0, 0) }
+    const update = () => {
+      const next = getRoute()
+      if (next !== window.location.hash.slice(1)) history.replaceState(null, '', `#${next}`)
+      setRoute(next); window.scrollTo(0, 0)
+    }
+    update()
     window.addEventListener('hashchange', update)
     return () => window.removeEventListener('hashchange', update)
   }, [])
   useEffect(() => {
-    if (!message) return
-    const timer = setTimeout(() => setMessage(''), 4500)
-    return () => clearTimeout(timer)
-  }, [message])
-  const section = route.split('/')[0]
+    document.documentElement.dataset.theme = resolveTheme(theme)
+    if (theme === 'system') localStorage.removeItem('zigos-theme')
+    else localStorage.setItem('zigos-theme', theme)
+  }, [theme])
+
+  const [section, spendTab = 'subscriptions', detailId] = route.split('/')
   const current = navigation.find(item => item.id === section)
-  const selectedId = section === 'subscriptions' ? Number(route.split('/')[1]) : NaN
-  const selected = workspace?.rows.find(row => row.id === selectedId)
+  const selectedId = section === 'spend' && spendTab === 'subscriptions' && detailId ? Number(detailId) : NaN
+  const selected = rows.find(row => row.id === selectedId)
+  const canEdit = meta.data?.can_edit ?? false
+  const renewalsDue = rows.filter(row => ['due', 'overdue'].includes(row.renewal_status)).length
   const subtitle = {
-    subscriptions: 'Manage recurring commitments, ownership and renewal dates.',
-    renewals: 'Check upcoming renewals and review the reminder inbox.',
-    cloud: 'Azure usage, budget risks and forecast evidence.',
+    spend: spendTab === 'cloud' ? 'Azure usage, budget risks and forecast evidence.' : 'Paid tools and licences outside Azure: owners, seats and renewal dates.',
+    renewals: 'What renews next, and what to cut first.',
+    ask: 'Questions about what The Zig pays for, answered from this workspace.',
     'coming-soon': 'Planned integrations and capabilities.',
   }[section]
+  const error = meta.error ?? inbox.error
 
-  function toggleTheme() {
-    const next = theme === 'dark' ? 'light' : 'dark'
-    document.documentElement.dataset.theme = next
-    localStorage.setItem('zigos-theme', next)
-    setTheme(next)
+  async function refresh() {
+    await Promise.all([refreshSubscriptions(), queryClient.invalidateQueries()])
   }
 
-  async function saved(row: Subscription) {
+  async function saved(row: Subscription, created: boolean) {
     setForm(null)
-    setMessage('Subscription updated.')
-    setWorkspace(previous => previous && { ...previous, rows: [...previous.rows.filter(item => item.id !== row.id), row].sort((a, b) => a.name.localeCompare(b.name)) })
-    window.location.hash = `subscriptions/${row.id}`
-    await refresh()
+    await upsertSubscription(row)
+    toast.add({ title: created ? 'Subscription added' : 'Subscription updated', description: row.name, type: 'success' })
+    window.location.hash = `spend/subscriptions/${row.id}`
+    void queryClient.invalidateQueries({ queryKey: ['inbox'] })
   }
+  const register = canEdit && <button className="button primary" onClick={() => setForm({ row: null })}><Plus size={17} /> Add subscription</button>
 
-  return <div className="shell">
-    <aside className="sidebar">
-      <a href="#overview" className="brand"><span className="brand-mark">Z</span><div><strong>ZigOS<span>.</span></strong><small>THE ZIG GROUP</small></div></a>
-      <div className="sidebar-content"><span className="nav-caption">COST MGMT MONITORING</span><nav aria-label="Workspace">
-        {navigation.map(({ id, text, icon: Icon }) => <a href={`#${id}`} key={id} aria-current={section === id ? 'page' : undefined}
-          onClick={() => { if (id === 'subscriptions') setFlagged(false) }}><Icon size={19} /><span>{text}</span>
-          {id === 'renewals' && !!workspace?.rows.some(row => ['due', 'overdue'].includes(row.renewal_status)) &&
-            <small>{workspace.rows.filter(row => ['due', 'overdue'].includes(row.renewal_status)).length}</small>}</a>)}
-      </nav></div>
-      <div className="workspace-footer"><span className="online-dot" /><div><strong>The Zig</strong><small>{workspace?.meta.data_mode === 'live' ? 'Live workspace' : 'Demo workspace'}</small></div></div>
-    </aside>
-    <div className="main-shell">
-      <header className="topbar"><div><span>Workspace</span><span className="muted">/</span><strong>{current?.text ?? 'Overview'}</strong></div>
-        <div>{workspace && <span className="mode"><i />{workspace.meta.data_mode === 'demo' ? 'SAMPLE DATA' : 'LIVE DATA'}</span>}
-          <button className="icon-button" aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}>{theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button>
-        </div></header>
-      <main className="content">
-        {error && <div className="notice error" role="alert">{error} <button className="text-button" onClick={refresh} disabled={refreshing}><RefreshCw size={15} /> Retry</button></div>}
-        {!workspace && !error && <p className="empty" role="status">Loading workspace…</p>}
-        {message && <div className="toast" role="status">{message}</div>}
-        {workspace && <>
+  return <SidebarProvider>
+    <AppSidebar section={section} renewalsDue={renewalsDue} theme={theme} setTheme={setTheme} />
+    <SidebarInset className="min-w-0 bg-[var(--bg)]">
+      <header className="topbar sticky top-0 z-10">
+        <div><SidebarTrigger className="-ml-1" /><span>Workspace</span><span className="muted">/</span><strong>{current?.text ?? 'Overview'}</strong></div>
+      </header>
+      <main className="content w-full">
+        {error && <div className="notice error" role="alert">{(error as Error).message} <button className="text-button" onClick={refresh}><RefreshCw size={15} /> Retry</button></div>}
+        {(isLoading || meta.isLoading) && !error && <p className="empty" role="status">Loading…</p>}
+        {meta.data && <>
           {section === 'overview' ? <header className="hero">
             <div className="mosaic" aria-hidden="true"><i /><i /><i /><i /><i /><i /><i /><i /><i /></div>
             <span className="eyebrow"><Wallet size={15} /> FINANCE WORKSPACE</span>
             <h1>Cost intelligence<span>.</span></h1>
             <p>Track what The Zig pays for and decide what to renew before the next bill.</p>
-            {workspace.meta.can_edit && <button className="button primary" onClick={() => setForm({ row: null })}><Plus size={17} /> Register subscription</button>}
+            {register}
           </header> : <header className="page-header"><div>
-            {selected && <a className="text-button" href="#subscriptions"><ArrowLeft size={14} /> Back to subscriptions</a>}
+            {selected && <a className="text-button" href="#spend/subscriptions"><ArrowLeft size={14} /> Back to subscriptions</a>}
             <h1>{selected?.name ?? current?.text ?? 'Page unavailable'}</h1><p>{selected ? `${selected.provider} · Subscription details` : subtitle}</p>
-          </div>{section === 'subscriptions' && !selected && workspace.meta.can_edit && <button className="button primary" onClick={() => setForm({ row: null })}><Plus size={17} /> Register subscription</button>}</header>}
-          {workspace.meta.data_mode === 'demo' && <div className="demo-note"><CircleAlert size={16} /><span>Demo workspace · Sample costs, seats and renewal dates.</span></div>}
-          {section === 'overview' && <Overview rows={workspace.rows} onFlags={() => { setFlagged(true); window.location.hash = 'subscriptions' }} />}
-          {section === 'subscriptions' && (selected
-            ? <SubscriptionDetails row={selected} canEdit={workspace.meta.can_edit} onEdit={() => setForm({ row: selected })} onSaved={saved} />
-            : Number.isNaN(selectedId) ? <Register rows={workspace.rows} flagged={flagged} setFlagged={setFlagged} />
-            : <p className="empty">Subscription was not found. <a href="#subscriptions">Open the register <ArrowUpRight size={14} /></a></p>)}
-          {section === 'renewals' && <Renewals rows={workspace.rows} events={workspace.inbox} canEdit={workspace.meta.can_edit} refresh={refresh} />}
-          {section === 'cloud' && <CloudView meta={workspace.meta} />}
-          {section === 'predictive-analytics' && <PredictiveAnalytics demo={workspace.meta.data_mode === 'demo'} />}
+          </div>{section === 'spend' && spendTab === 'subscriptions' && !selected && register}</header>}
+          {meta.data.data_mode === 'demo' && <div className="demo-note"><CircleAlert size={16} /><span>Sample data: costs, seats and renewal dates are examples.</span></div>}
+          {section === 'overview' && <Overview rows={rows} onFlags={() => { setFlagged(true); window.location.hash = 'spend/subscriptions' }} />}
+          {section === 'spend' && !selected && <Tabs value={spendTab} onValueChange={value => { window.location.hash = `spend/${value}` }} className="spend-tabs">
+            <TabsList><TabsTrigger value="subscriptions">Subscriptions</TabsTrigger><TabsTrigger value="cloud">Cloud</TabsTrigger></TabsList>
+            <TabsContent value="subscriptions">{detailId
+              ? <p className="empty">Subscription not found. <a href="#spend/subscriptions">Back to subscriptions <ArrowUpRight size={14} /></a></p>
+              : <Register rows={rows} flagged={flagged} setFlagged={setFlagged} canEdit={canEdit} onEdit={row => setForm({ row })} />}</TabsContent>
+            <TabsContent value="cloud"><CloudView meta={meta.data} /></TabsContent>
+          </Tabs>}
+          {section === 'spend' && selected && <SubscriptionDetails row={selected} canEdit={canEdit} onEdit={() => setForm({ row: selected })} onSaved={row => saved(row, false)} />}
+          {section === 'renewals' && <Renewals rows={rows} events={inbox.data ?? []} canEdit={canEdit} refresh={refresh} onEdit={row => setForm({ row })} />}
+          {section === 'ask' && <Ask />}
+          {section === 'predictive-analytics' && <PredictiveAnalytics demo={meta.data.data_mode === 'demo'} />}
           {section === 'coming-soon' && <Roadmap />}
-          {form && <SubscriptionDialog row={form.row} rows={workspace.rows} onClose={() => setForm(null)} onSaved={saved} />}
+          {form && <SubscriptionDialog row={form.row} rows={rows} onClose={() => setForm(null)} onSaved={row => saved(row, !form.row)} />}
         </>}
       </main>
-    </div>
-  </div>
+    </SidebarInset>
+  </SidebarProvider>
 }

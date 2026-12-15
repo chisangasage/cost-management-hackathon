@@ -3,7 +3,7 @@ import { fieldLabels, filterFields, label, type Filters, type Subscription } fro
 
 export function Status({ value }: { value: string }) {
   const tone = ['active', 'confirmed', 'decided', 'renew'].includes(value) ? 'good'
-    : ['due', 'overdue', 'estimated', 'review_needed', 'missing', 'needs_owner'].includes(value) ? 'warning' : ''
+    : ['due', 'overdue', 'estimated', 'review_needed', 'missing', 'needs_owner', 'Warning', 'Suspended', 'LockedOut'].includes(value) ? 'warning' : ''
   return <span className={`chip ${tone}`}>{label(value)}</span>
 }
 

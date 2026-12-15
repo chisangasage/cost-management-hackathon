@@ -84,7 +84,7 @@ export function Overview({ rows, onFlags }: { rows: Subscription[]; onFlags: () 
       <aside className="panel action-panel">
         <div className="panel-heading"><div><h2>Needs attention</h2><p>Renewals and records to review</p></div><span className="panel-icon"><Bell size={18} /></span></div>
         <div className="action-count"><div><strong>{due.length}</strong><span>Renewal decisions</span></div><div><strong>{flagged.length}</strong><span>Flagged records</span></div></div>
-        {due.slice(0, 4).map(row => <a href={`#subscriptions/${row.id}`} className="action-row" key={row.id}>
+        {due.slice(0, 4).map(row => <a href={`#spend/subscriptions/${row.id}`} className="action-row" key={row.id}>
           <CalendarClock size={17} /><div><strong>{row.name}</strong><small>{formatDate(row.renewal_date)} · {row.owner ?? 'Needs owner'}</small></div>
           <Status value={row.renewal_status} />
         </a>)}

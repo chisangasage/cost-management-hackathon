@@ -130,10 +130,8 @@ export function Roadmap() {
     { title: 'Renewal decisions', description: 'Compare seat usage and recurring costs before renewal so owners can review what to keep or change.', icon: CalendarClock },
   ]
   const entries = [
-    ['Microsoft 365 and Azure DevOps sync', 'Import seat counts, assignments and billing evidence for licensed plans.'],
+    ['Azure DevOps sync', 'Import seat counts, assignments and billing evidence for Azure DevOps plans.'],
     ['OpenAI and Claude usage feeds', 'Connect organization billing and usage to compare consumption with commitments.'],
-    ['Teams renewal delivery', 'Route reminders to owners with delivery history and escalation.'],
-    ['ZigOS sign-in and permissions', 'Apply Finance, Admin and Owner permissions through the shared ZigOS identity platform.'],
     ['Credit runway and cost allocation', 'Connect verified credit balances and allocation tags for forecasts by team and client.'],
   ]
   return <div className="stack">

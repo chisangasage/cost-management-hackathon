@@ -99,6 +99,46 @@ Store `TEAMS_WEBHOOK_URL` in the ignored `.env.live` file. The pilot displays wh
 
 For PostgreSQL, start `docker compose up -d db` and set `DATABASE_URL=postgresql+psycopg://zig:localdev@127.0.0.1:55432/zig_finops` in `.env` before running migrations and the seed. The example password is only for local development.
 
+## Subscriptions, renewals and Microsoft 365
+
+A subscription with **Billing started** posts one recurring charge per billing date, from that date to today or **Billing ended**, so Overview totals include SaaS spend next to Azure. The billing day follows the renewal date. Editing the amount or dates rewrites those charges.
+
+Microsoft 365 plans sync once a day from Microsoft Graph, and **Renewals → Sync Microsoft 365** syncs on demand. The MSAI service principal needs the Graph application permissions `Organization.Read.All`, `LicenseAssignment.Read.All` and `User.Read.All` with admin consent. Each plan becomes a per-seat subscription with seats, seats in use, holders, Microsoft's lifecycle state and next renewal date. Graph has no prices: a price entered in the register wins, otherwise Microsoft's list price is used and labeled. **Cut before renewal** lists unassigned seats and seats held by disabled accounts.
+
+Renewal alerts post to `ZIG_RENEWALS_TEAMS_WEBHOOK_URL`, kept separate from the predictive alerts channel. Each alert is sent once.
+
+**Renewal advice.** For each renewal inside its reminder window, and for any plan Microsoft reports as lapsing, the app suggests keep, reduce seats, cancel or review, with the monthly and yearly saving. The code works out every number (seats in use, disabled holders, price per seat, saving). Azure OpenAI only picks the action and writes the reasons, so it can't make up figures. Without `AZURE_OPENAI_*`, or if the call fails, simple rules give the advice and it is labeled "Rule-based". Advice is saved in each subscription's history, refreshed daily when the facts change, and added to the Teams renewal alert. **Renewals → Savings found** totals it.
+
+**Ask.** A chat for finance questions such as "What renews in the next 30 days?", "Where can we save?" or "Who holds Visio seats?". It uses the Vercel AI SDK (`useChat`) in the browser, with `POST /assistant/chat` streaming the AI SDK UI message format from Azure OpenAI. The model can only call read-only lookups (subscriptions, renewals with advice, savings, seat holders, monthly spend), so every figure comes from the workspace, and it declines questions outside The Zig's costs.
+
+## Sign-in and roles
+
+Sign-in uses ZigOS, as the Access Requests Manager does. The browser goes to the ZigOS login page, comes back to `/auth/callback?code=…`, and the code is exchanged for ZigOS tokens. Every API call sends the token, and the backend checks it with ZigOS `GET /users/me` (cached for 30 seconds).
+
+| Role | From ZigOS | Can |
+| --- | --- | --- |
+| Viewer | Any role or permission for `cost-management` | Read everything; change their own subscriptions (reminders, decision, active/inactive, advice) |
+| Finance | A role named Finance, or `write`/`manage` on `subscriptions` | Add and edit subscriptions, owners and prices |
+| Admin | App admin, super admin, or `manage` on `costs` | Everything, plus syncs, Teams alerts, imports and scans |
+
+Anyone without a role for the app gets "You don't have access to Cost Management yet". Refusals are logged.
+
+| Variable | Purpose |
+| --- | --- |
+| `ZIGOS_API_BASE` | ZigOS API, e.g. `https://zigos-api.zigos.ai/api/v1` |
+| `ZIGOS_BASE_URL` | ZigOS login site, e.g. `https://zigos.ai` |
+| `ZIGOS_APP_SLUG` | `cost-management` |
+| `ZIGOS_RETURN_URL` | Optional; defaults to `<this site>/auth/callback` |
+| `ZIG_AUTH_LOCAL`, `ZIG_LOCAL_ROLE` | Local testing only: act as `ZIG_PROFILE_UPN` with this role. Never set in production. |
+
+In live mode without `ZIGOS_API_BASE` or `ZIG_AUTH_LOCAL=1`, the API refuses requests with "Sign-in isn't configured".
+
+## Rollback
+
+1. Revert the merge commit on `main` and redeploy the previous build.
+2. If the release added a migration, run `alembic downgrade <previous revision>` first (for this release: `alembic downgrade c7a24f9e1d05` removes `directory_users.department`).
+3. Recurring charges are rebuilt from subscriptions, so no cost data needs restoring.
+
 ## API
 
 | Route | Purpose |
@@ -118,6 +158,14 @@ For PostgreSQL, start `docker compose up -d db` and set `DATABASE_URL=postgresql
 | `GET /recommendations` | Low-utilization opportunities needing review |
 | `GET /anomalies` | Robust daily spending spikes |
 | `GET /alerts` | Budget and renewal signals |
+| `POST /m365/sync`, `GET /m365/status` | Sync Microsoft 365 plans and read the last sync |
+| `GET /subscriptions/{id}/seats` | Seat holders for a Microsoft 365 plan |
+| `POST /renewals/notify` | Send new renewal alerts to the renewals Teams channel |
+| `PATCH /subscriptions/{id}` | Apply one row action (owner, price, status, reminder) |
+| `GET /renewals/advice`, `POST /renewals/{id}/advice` | Latest advice for every subscription; get fresh advice for one |
+| `GET /directory/users`, `GET /me` | People in the tenant (owner picker); the signed-in person |
+| `POST /assistant/chat` | Ask: streamed answers (Vercel AI SDK UI message stream) |
+| `GET /auth/config`, `POST /auth/zigos/exchange-code`, `POST /auth/refresh` | ZigOS sign-in |
 | `GET /subscriptions`, `POST /subscriptions`, `PUT /subscriptions/{id}` | Register, normalize and review recurring subscriptions |
 | `POST /subscriptions/{id}/decision`, `GET /subscriptions/{id}/history` | Record a renewal decision and inspect audit history |
 | `GET /renewals/inbox`, `POST /renewals/check` | Read scheduled in-app reminders and check for due records |

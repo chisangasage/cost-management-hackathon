@@ -3,17 +3,18 @@
 from datetime import date
 from hashlib import sha256
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import Subscription, SubscriptionEvent, utcnow
+from backend.auth import current_user, require_row_edit
 from backend.schemas import RenewalDecisionInput
 from backend.subscription_records import (
     billing_amount, contracts, event, event_payload, get_contract,
-    renewal_status, require_edit, serialize,
+    renewal_status, require_edit, require_writes, serialize,
 )
 
 router = APIRouter()
@@ -47,9 +48,10 @@ def enqueue_renewals(db: Session, today: date, records: list[Subscription] | Non
     return count
 
 
-@router.post("/subscriptions/{record_id}/decision", dependencies=[Depends(require_edit)])
-def record_decision(record_id: int, payload: RenewalDecisionInput, db: Session = Depends(get_db)):
+@router.post("/subscriptions/{record_id}/decision", dependencies=[Depends(require_writes)])
+def record_decision(record_id: int, payload: RenewalDecisionInput, request: Request, db: Session = Depends(get_db)):
     record = get_contract(db, record_id)
+    require_row_edit(current_user(request), record.owner)
     if record.status != "active" or record.renewal_date != payload.renewal_date:
         raise HTTPException(409, "This renewal changed. Refresh the register and try again.")
     if record.renewal_decision != payload.decision:
