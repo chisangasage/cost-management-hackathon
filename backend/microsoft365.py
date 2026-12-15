@@ -316,6 +316,9 @@ def run_daily_tasks(force: bool = False) -> dict:
                 result["m365"] = sync_microsoft365(db, today)
             except GraphError as exc:
                 result["m365"] = {"error": str(exc)}
+        if DATA_MODE == "live":
+            from backend.azure_sync import sync_azure
+            result["azure"] = sync_azure(db, today)
         result["recurring_charges"] = rebuild_all(db, today)
         result["reminders"] = enqueue_renewals(db, today)
         from backend.renewal_advisor import advise_due

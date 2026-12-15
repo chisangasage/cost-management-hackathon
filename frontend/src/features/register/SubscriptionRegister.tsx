@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { InfoTip } from '@/components/info-tip'
 import { ArrowUpRight } from 'lucide-react'
 import { DataPagination, usePaged } from '@/components/data-pagination'
 import { RowActions, usePeople } from '@/components/row-actions'
@@ -10,37 +11,38 @@ import { FilterBar, Status } from '../../SubscriptionUi'
 import { api, filterRecords, formatDate, jsonRequest, label, money, priceSources, type Filters, type Seat, type Subscription } from '../../subscriptions'
 import { RenewalDecision, SubscriptionHistory } from '../renewals/Renewals'
 
-type View = 'all' | 'attention' | 'm365' | 'archived'
+type View = 'all' | 'attention' | 'archived'
 
-export function Register({ rows, flagged, setFlagged, canEdit, onEdit }: {
-  rows: Subscription[]; flagged: boolean; setFlagged: (value: boolean) => void; canEdit: boolean; onEdit: (row: Subscription) => void
+/** The register for one Spend tab: tools added by hand, or plans synced from Microsoft 365. */
+export function Register({ scope, rows: allRows, flagged, setFlagged, canEdit, onEdit }: {
+  scope: 'manual' | 'm365'; rows: Subscription[]; flagged: boolean; setFlagged: (value: boolean) => void; canEdit: boolean; onEdit: (row: Subscription) => void
 }) {
+  const rows = allRows.filter(row => (row.source === 'm365') === (scope === 'm365'))
   const [query, setQuery] = useState('')
   const [filters, setFilters] = useState<Filters>({})
   const view: View = flagged ? 'attention' : 'all'
   const [tab, setTab] = useState<View>(view)
   useEffect(() => setTab(view), [view])
   const visible = rows.filter(row => tab === 'archived' ? row.status === 'archived' : row.status !== 'archived')
-  const scoped = visible.filter(row => tab === 'm365' ? row.source === 'm365' : true)
+  const scoped = visible
   const matches = filterRecords(scoped, filters, query, tab === 'attention')
   const paged = usePaged(matches)
   const counts = { all: rows.filter(row => row.status !== 'archived').length, attention: rows.filter(row => row.status !== 'archived' && row.flags.length).length,
-    m365: rows.filter(row => row.status !== 'archived' && row.source === 'm365').length, archived: rows.filter(row => row.status === 'archived').length }
+    archived: rows.filter(row => row.status === 'archived').length }
   return <section className="panel">
     <div className="panel-heading items-center">
       <Tabs value={tab} onValueChange={value => { setTab(value as View); setFlagged(value === 'attention') }}>
         <TabsList>
           <TabsTrigger value="all">All <span className="tab-count">{counts.all}</span></TabsTrigger>
           <TabsTrigger value="attention">Needs attention <span className="tab-count">{counts.attention}</span></TabsTrigger>
-          {counts.m365 > 0 && <TabsTrigger value="m365">Microsoft 365 <span className="tab-count">{counts.m365}</span></TabsTrigger>}
           {counts.archived > 0 && <TabsTrigger value="archived">Archived <span className="tab-count">{counts.archived}</span></TabsTrigger>}
         </TabsList>
       </Tabs>
-      {tab === 'm365' && <SyncStatus />}
+      {scope === 'm365' && <SyncStatus />}
     </div>
     <FilterBar rows={scoped} filters={filters} setFilters={setFilters} query={query} setQuery={setQuery} />
     <div className="table-scroll"><table>
-      <thead><tr><th>Subscription</th><th>Owner</th><th>Billing cost</th><th>Renewal</th><th>Status</th><th>Flags</th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
+      <thead><tr><th>Subscription</th><th>Owner</th><th>Billing cost<InfoTip>What each bill charges, per its billing cycle.</InfoTip></th><th>Renewal</th><th>Status</th><th>Flags<InfoTip>Things to check: missing details, an overdue review, unused or disabled seats, or a plan Microsoft has suspended.</InfoTip></th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
       <tbody>{paged.pageRows.map(row => <tr key={row.id}>
         <td><a className="row-link" href={`#spend/subscriptions/${row.id}`}>{row.name}<ArrowUpRight size={14} /></a><small>{row.provider}{row.category ? ` · ${row.category}` : ''}</small></td>
         <td>{row.owner ?? <span className="muted">Unassigned</span>}<small>{row.department}</small></td>

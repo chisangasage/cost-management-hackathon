@@ -72,3 +72,12 @@ def test_tools_read_the_register():
         found = assistant.run_tool(db, "find_subscriptions", {"search": "fireflies", "status": None}, date(2026, 12, 15))
         assert found["count"] == 1 and found["subscriptions"][0]["owner"] == "Ops"
         assert assistant.run_tool(db, "seat_holders", {"plan": "nope"}, date(2026, 12, 15))["error"]
+
+
+def test_instructions_carry_name_time_and_scope():
+    from datetime import date
+    from backend.assistant import _instructions
+    text = _instructions(date(2026, 12, 15), "Chisomo Singogo", {"timezone": "Africa/Blantyre", "local_time": "15/12/2026, 19:05"})
+    assert "Tuesday 15 December 2026" in text and "Africa/Blantyre" in text and "first name Chisomo" in text
+    assert "can only help with The Zig's costs" in text
+    assert "user's name" not in _instructions(date(2026, 12, 15), None, None)

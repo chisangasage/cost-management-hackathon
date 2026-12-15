@@ -1,4 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
+import { RenewalCalendar, SeatChart } from '@/components/charts'
+import { InfoTip } from '@/components/info-tip'
 import { ArrowUpRight, Bell, CalendarDays, Send } from 'lucide-react'
 import { DataPagination, usePaged } from '@/components/data-pagination'
 import { AdviceCell, useAdvice } from '@/components/advice'
@@ -48,9 +50,11 @@ export function Renewals({ rows, events, canEdit, refresh, onEdit }: {
   const notify = () => run('Sending to Teams', '/renewals/notify', result => `${result.accepted_alerts} alerts sent to Teams`)
 
   return <>{savingsFound > 0 && <div className="savings-found">
-    <span>Savings found</span><strong>{money(savingsFound, 'USD')}<small>/month</small></strong>
+    <span>Savings found<InfoTip>Monthly savings if you follow the advice on upcoming renewals: unused seats removed, unused plans cancelled.</InfoTip></span><strong>{money(savingsFound, 'USD')}<small>/month</small></strong>
     <span className="muted">{money(savingsFound * 12, 'USD')} a year across {advised.length} {advised.length === 1 ? 'renewal' : 'renewals'}</span>
   </div>}
+  {live.some(row => row.renewal_date) && <section className="panel"><div className="panel-heading"><div><h2>Renewal bills by month<InfoTip>What each month's renewals will bill, for priced plans in USD. Hover a bar to see the plans.</InfoTip></h2></div></div>
+    <RenewalCalendar rows={live} /></section>}
   <section className="panel">
     <div className="panel-heading items-center">
       <Tabs value={tab} onValueChange={value => setTab(value as RenewalsTab)}>
@@ -68,7 +72,7 @@ export function Renewals({ rows, events, canEdit, refresh, onEdit }: {
     </div>
 
     {tab === 'queue' && <>
-      <div className="table-scroll"><table><thead><tr><th>Subscription</th><th>Owner</th><th>Renewal</th><th>Billing cost</th><th>Reminder</th><th>Status</th><th>Advice</th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
+      <div className="table-scroll"><table><thead><tr><th>Subscription</th><th>Owner</th><th>Renewal</th><th>Billing cost</th><th>Reminder<InfoTip>When the Teams reminder goes out before the renewal date.</InfoTip></th><th>Status</th><th>Advice<InfoTip>Keep, reduce, cancel or review. AI weighs seat use and cost; the saving is calculated, not guessed. Hover a chip for the reasons.</InfoTip></th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
         <tbody>{queue.pageRows.map(row => <tr key={row.id}><td><a className="row-link" href={`#spend/subscriptions/${row.id}`}>{row.name} <ArrowUpRight size={14} /></a><small>{row.provider}</small></td>
           <td>{row.owner ?? <span className="muted">Unassigned</span>}</td><td>{formatDate(row.renewal_date)}</td>
           <td>{row.billing_amount === null ? <span className="warning-text">No price</span> : money(row.billing_amount, row.currency)}</td>
@@ -82,7 +86,8 @@ export function Renewals({ rows, events, canEdit, refresh, onEdit }: {
 
     {tab === 'cut' && <>
       {totalSaving > 0 && <p className="px-[19px] pb-3 text-sm text-muted-foreground">Up to <strong className="text-foreground">{money(totalSaving, 'USD')}</strong> a month in unused and unusable seats.</p>}
-      <div className="table-scroll"><table><thead><tr><th>Plan</th><th>Unused</th><th>Disabled holders</th><th>Monthly saving</th><th>Advice</th><th>Renewal</th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
+      <SeatChart rows={savings.map(item => item.row)} />
+      <div className="table-scroll"><table><thead><tr><th>Plan</th><th>Unused<InfoTip>Seats paid for but not assigned to anyone.</InfoTip></th><th>Disabled holders<InfoTip>Seats held by people whose accounts are disabled, usually leavers.</InfoTip></th><th>Monthly saving<InfoTip>Unused and disabled seats × price per seat.</InfoTip></th><th>Advice</th><th>Renewal</th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
         <tbody>{cut.pageRows.map(({ row, saving }) => <tr key={row.id}><td><a className="row-link" href={`#spend/subscriptions/${row.id}`}>{row.name} <ArrowUpRight size={14} /></a><small>{row.provider}</small></td>
           <td>{row.unassigned_seats ?? 0}</td><td>{row.disabled_holders}</td>
           <td>{saving === null ? <span className="warning-text">No price</span> : money(saving, row.currency)}</td>

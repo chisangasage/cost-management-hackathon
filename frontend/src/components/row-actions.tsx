@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import { LinesSkeleton } from '@/components/skeletons'
 import { Archive, ArchiveRestore, BellRing, CircleCheck, CircleDollarSign, CirclePause, ExternalLink, MoreHorizontal, Pencil, Search, Sparkles, UserMinus, UserPlus } from 'lucide-react'
 import { useMemo, useState, type FormEvent } from 'react'
 import { Button } from '@/components/ui/button'
@@ -96,7 +97,7 @@ function OwnerDialog({ row, onClose }: { row: Subscription; onClose: () => void 
       <div className="relative"><Search className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input autoFocus className="pl-8" placeholder="Search people" value={query} onChange={event => setQuery(event.target.value)} /></div>
       <div className="-mx-1 max-h-72 overflow-y-auto">
-        {isLoading && <p className="p-3 text-sm text-muted-foreground">Loading people…</p>}
+        {isLoading && <LinesSkeleton lines={4} />}
         {matches.map(person => <button key={person.id} type="button" onClick={() => choose(person.display_name ?? person.email ?? '')}
           className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-muted">
           <span className="grid size-8 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold">{initials(person.display_name)}</span>

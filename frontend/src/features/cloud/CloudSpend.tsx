@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { PageSkeleton } from '@/components/skeletons'
 import { CalendarClock, Gauge, Wallet } from 'lucide-react'
 import { Status } from '../../SubscriptionUi'
 import { api, formatDate, money, type Meta } from '../../subscriptions'
@@ -86,7 +87,7 @@ export function CloudView({ meta }: { meta: Meta }) {
     : []
   const deploymentEstimate = <DeploymentEstimate demo={meta.data_mode === 'demo'} budgets={budgetOptions} />
   if (error) return <div className="stack"><p className="notice error" role="alert">{error}</p>{deploymentEstimate}</div>
-  if (!data) return <p className="empty" role="status">Loading cloud spend…</p>
+  if (!data) return <PageSkeleton />
   const { spend, forecast, groups, recommendations, warnings, monitoredSubscription } = data
   if (!spend.data_available) return <div className="stack">{deploymentEstimate}<p className="empty">Import authorized usage costs to populate the cloud forecast.</p></div>
   const azure = spend.by_provider.find(row => row.provider === 'Azure')
@@ -98,7 +99,7 @@ export function CloudView({ meta }: { meta: Meta }) {
     {meta.data_mode === 'live' && <BudgetWarnings report={warnings} />}
     {deploymentEstimate}
     <section className="panel detail-panel">
-      <div className="panel-heading"><div><h2>Azure cost forecast</h2><p>{meta.data_mode === 'live' ? 'MCPP Subscription' : 'Sample Azure account'} · Cost data through {formatDate(spend.latest_import_date)}</p></div>
+      <div className="panel-heading"><div><h2>Azure cost forecast</h2><p>{meta.data_mode === 'live' ? 'All Azure subscriptions' : 'Sample Azure account'} · Cost data through {formatDate(spend.latest_import_date)}</p></div>
         <Status value={forecast.data_stale ? 'stale feed' : 'current feed'} /></div>
       <div className="cost-totals">
         <div><span>Azure month to date</span><strong>{money(azure?.amount ?? null, 'USD')}</strong></div>

@@ -133,6 +133,9 @@ def main():
                    "billing_status": {row["subscription"]: row["status"] for row in billing["coverage"]}})
         except (AzureIdentityError, OSError, sqlite3.Error) as exc:
             print({"tenant_billing_sync": "failed", "error": type(exc).__name__}, file=sys.stderr)
+        from backend.azure_sync import load_tenant_costs
+        with SessionLocal() as db:
+            print({"azure_tenant_costs": load_tenant_costs(db)})
         command = [sys.executable, "-m", "backend.import_cli", "azure", "--subscription", subscription,
                    "--start", (args.as_of - timedelta(days=7)).isoformat(), "--end", (args.as_of + timedelta(days=1)).isoformat()]
         for attempt in range(3):
