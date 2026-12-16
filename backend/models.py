@@ -19,7 +19,8 @@ class Provider(Base):
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
-    __table_args__ = (UniqueConstraint("provider_id", "external_account_id", name="uq_subscriptions_provider_account"),)
+    __table_args__ = (UniqueConstraint("provider_id", "external_account_id", name="uq_subscriptions_provider_account"),
+                      UniqueConstraint("source", "external_ref", name="uq_subscription_source_ref"))
     id: Mapped[int] = mapped_column(primary_key=True)
     provider_id: Mapped[int] = mapped_column(ForeignKey("providers.id"))
     name: Mapped[str] = mapped_column(String(160))
@@ -42,6 +43,13 @@ class Subscription(Base):
     reviewed_at: Mapped[date | None] = mapped_column(Date)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     renewal_decision: Mapped[str | None] = mapped_column(String(30))
+    start_date: Mapped[date | None] = mapped_column(Date)
+    end_date: Mapped[date | None] = mapped_column(Date)
+    source: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual")
+    external_ref: Mapped[str | None] = mapped_column(String(80))
+    price_source: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual")
+    license_state: Mapped[str | None] = mapped_column(String(20))
+    seats_assigned: Mapped[int | None] = mapped_column(Integer)
     provider: Mapped[Provider] = relationship()
 
 
@@ -101,6 +109,37 @@ class RenewalDelivery(Base):
     status: Mapped[str] = mapped_column(String(16))
     attempts: Mapped[list] = mapped_column(JSON, default=list)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SubscriptionSeat(Base):
+    __tablename__ = "subscription_seats"
+    __table_args__ = (UniqueConstraint("subscription_id", "user_id", name="uq_subscription_seat_user"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(ForeignKey("subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(80))
+    display_name: Mapped[str | None] = mapped_column(String(256))
+    user_principal_name: Mapped[str | None] = mapped_column(String(256))
+    account_enabled: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class DirectoryUser(Base):
+    __tablename__ = "directory_users"
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    display_name: Mapped[str | None] = mapped_column(String(256))
+    user_principal_name: Mapped[str | None] = mapped_column(String(256))
+    mail: Mapped[str | None] = mapped_column(String(256))
+    job_title: Mapped[str | None] = mapped_column(String(256))
+    department: Mapped[str | None] = mapped_column(String(256))
+    account_enabled: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class SyncRun(Base):
+    __tablename__ = "sync_runs"
+    kind: Mapped[str] = mapped_column(String(40), primary_key=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    detail: Mapped[dict | None] = mapped_column(JSON)
 
 
 class Resource(Base):

@@ -14,6 +14,10 @@ from sqlalchemy.orm import Session
 from alembic.script import ScriptDirectory
 
 from backend.auth import Principal, current_user, require_integrations, require_workspace, router as auth_router, settings as auth_settings
+from backend.assistant import router as assistant_router
+from backend.directory import router as directory_router
+from backend.microsoft365 import router as microsoft365_router
+from backend.renewal_advisor import router as advisor_router
 from backend.budget_warning_report import budget_warning_report
 from backend.database import DATA_MODE, get_db, verify_live_database
 from backend.deployment_estimates import router as deployment_estimates_router
@@ -44,6 +48,10 @@ release_revision = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "mi
 app.include_router(auth_router)
 app.include_router(subscription_router)
 app.include_router(renewal_router)
+app.include_router(advisor_router)
+app.include_router(microsoft365_router)
+app.include_router(directory_router)
+app.include_router(assistant_router)
 app.include_router(integration_router)
 app.include_router(risk_router)
 app.include_router(deployment_estimates_router, dependencies=[Depends(require_workspace)])

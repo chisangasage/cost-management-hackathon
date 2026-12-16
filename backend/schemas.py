@@ -33,6 +33,22 @@ class ImportInput(BaseModel):
     records: list[ChargeInput] = Field(min_length=1, max_length=10000)
 
 
+class SubscriptionPatch(BaseModel):
+    """A partial change from a row action: only the fields sent are applied."""
+    model_config = ConfigDict(str_strip_whitespace=True)
+    owner: str | None = Field(default=None, max_length=160)
+    owner_subject: UUID | None = None
+    department: str | None = Field(default=None, max_length=100)
+    category: str | None = Field(default=None, max_length=80)
+    status: Literal["active", "inactive", "cancelled", "archived"] | None = None
+    recurring_amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=4)
+    reminder_days: int | None = Field(default=None, ge=1, le=365)
+    renewal_date: date | None = Field(default=None, ge=date(1900, 1, 1))
+    start_date: date | None = Field(default=None, ge=date(1900, 1, 1))
+    end_date: date | None = Field(default=None, ge=date(1900, 1, 1))
+    cost_status: Literal["confirmed", "estimated"] | None = None
+
+
 class SubscriptionInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     provider: str = Field(min_length=1, max_length=80)
@@ -51,9 +67,13 @@ class SubscriptionInput(BaseModel):
     seats: int | None = Field(default=None, ge=1, le=1000000)
     cost_status: Literal["confirmed", "estimated"] = "estimated"
     reminder_days: int = Field(default=30, ge=1, le=365)
+    start_date: date | None = Field(default=None, ge=date(1900, 1, 1))
+    end_date: date | None = Field(default=None, ge=date(1900, 1, 1))
 
     @model_validator(mode="after")
     def validate_pricing(self):
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("End date must be on or after the start date")
         if self.pricing_basis == "per_seat" and self.seats is None:
             raise ValueError("Seat count is required for per-seat pricing")
         if self.pricing_basis != "per_seat":

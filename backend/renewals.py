@@ -13,7 +13,7 @@ from backend.database import get_db
 from backend.models import Subscription, SubscriptionEvent, utcnow
 from backend.schemas import RenewalDecisionInput
 from backend.subscription_records import (
-    billing_amount, contract_scope, contracts, event, event_payload, get_contract,
+    billing_amount, contract_scope, contracts, disabled_holders, event, event_payload, get_contract,
     renewal_status, require_edit, require_record_edit, serialize,
 )
 
@@ -60,7 +60,7 @@ def record_decision(record_id: int, payload: RenewalDecisionInput, db: Session =
         record.renewal_decision = payload.decision
         record.updated_at = utcnow()
     db.commit()
-    return serialize(record, date.today())
+    return serialize(record, date.today(), disabled_holders(db).get(record.id, 0))
 
 
 @router.get("/subscriptions/{record_id}/history")

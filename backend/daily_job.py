@@ -14,6 +14,9 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.microsoft365 import GraphError, graph_configured, notify_teams, sync_microsoft365
+from backend.recurring_charges import rebuild_all
+from backend.renewal_advisor import advise_due
 from backend.database import SessionLocal, verify_live_database
 from backend.intelligence import allocation, readiness, resource_group_budgets, spend_horizons
 from backend.logic import alerts, cost_summary, forecast
@@ -135,6 +138,12 @@ def run_daily(as_of: date, *, sync: bool = True, force: bool = False) -> dict:
             except (SQLAlchemyError, OSError, ValueError):
                 failures["software"] = "Software refresh could not finish."
         with SessionLocal() as db:
+            if sync and graph_configured():
+                try:
+                    sync_microsoft365(db, as_of)
+                except GraphError:
+                    failures["m365"] = "Microsoft 365 plans could not be refreshed."
+            rebuild_all(db, as_of)
             queued = enqueue_renewals(db, as_of)
             db.commit()
             payload = report(db, as_of)
@@ -143,6 +152,13 @@ def run_daily(as_of: date, *, sync: bool = True, force: bool = False) -> dict:
             reports.update({period: payload for period in ("daily", "weekly", "monthly")})
         refresh_risks(as_of)
         if sync:
+            try:
+                with SessionLocal() as db:
+                    advise_due(db, as_of)
+                    db.commit()
+                    notify_teams(db, as_of)
+            except (SQLAlchemyError, OSError, RuntimeError, ValueError):
+                failures["renewal_advice"] = "Renewal advice or channel delivery could not finish."
             try:
                 delivery = deliver_renewals(as_of)
             except (SQLAlchemyError, OSError, ValueError):

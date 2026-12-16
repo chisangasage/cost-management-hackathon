@@ -27,6 +27,14 @@ The [team module handoff](docs/zigos-cost-management-design.html#team-modules) a
 
 Use the [Predictive Cost Intelligence build plan](docs/zigos-predictive-ai-build-plan.html) for the next release architecture, team interfaces, user flow and production judging evidence.
 
+## Microsoft 365, renewal charts, and Ask
+
+Use **Spend → Microsoft 365** for plans synced from Microsoft Graph. The existing daily job refreshes plans and the owner directory. Integration managers can also sync on demand. Grant the source identity the Graph application permissions `Organization.Read.All`, `LicenseAssignment.Read.All`, and `User.Read.All` with admin consent for plans, lifecycle dates, and seat assignments. Finance and assigned owners can open seat holder details. Graph provides quantities and lifecycle dates. Microsoft list prices are labeled estimates until Finance enters the actual price.
+
+Use **Renewals** to compare the next 12 months of scheduled bills by currency and review unused seats. Subscription billing dates generate recurring records for planning. Overview's reported-spend charts use the provider reporting sources. **Ask** streams answers over workspace spend and renewals when the existing `AZURE_OPENAI_*` settings are configured. Renewal advice uses those settings when available and labels its rule-based fallback.
+
+The optional renewal summary channel uses `ZIG_RENEWALS_TEAMS_WEBHOOK_URL` and `ZIG_RENEWALS_TEAMS_DESTINATION`. Individual renewal messages continue to use the verified Teams workflow.
+
 ## Prepare Azure costs and evaluate forecasts
 
 The batch job takes the categorized Azure cost CSV and its matching coverage CSV. It validates the source, aggregates observed historical charges by subscription, resource group, currency and day, and saves the model table to `data/forecasting/daily_costs_model.csv`. Provisional charges and unobserved days are excluded. The source files and the live dashboard database are read separately.
@@ -234,4 +242,3 @@ The registered `ZigOS-MCPP-Intelligence` Windows task runs at 08:00 Africa/Lusak
 - Forecast ranges reflect the empirical error on the available data. Use closed-period accuracy, warning lead time, and false-alert counts when checking forecasting targets.
 - Source health is tracked separately for Azure, Microsoft 365, Azure DevOps, OpenAI, Claude, and Teams. Confirm each source in the staging environment with its authorized credentials and verify one Teams message in its intended destination. HTTP 202 records workflow acceptance.
 - Load approved staging records and verified invoice evidence through the runbook. Every workspace requires ZigOS authentication.
-

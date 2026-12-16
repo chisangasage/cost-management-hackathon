@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from backend.connectors.microsoft_licenses import license_cache
 from backend.connectors.azure_identity import expected_subscriptions
 from backend.database import get_db
+from backend.recurring_charges import SOURCE as REGISTER_SOURCE
 from backend.models import ChargeLine, Provider, Resource, SourceSnapshot, Subscription
 from backend.predictive_scans import store as scan_store
 from forecasting.azure_billing import billing_store
@@ -55,7 +56,7 @@ def summarize_spend(db: Session, end: date, *, accounts: dict[str, str], coverag
                     ChargeLine.usage_date, func.sum(ChargeLine.amount))
              .select_from(ChargeLine).join(Provider, ChargeLine.provider_id == Provider.id)
              .outerjoin(Subscription, ChargeLine.subscription_id == Subscription.id)
-             .where(ChargeLine.usage_date >= start, ChargeLine.usage_date < end, ChargeLine.synthetic.is_(False))
+             .where(ChargeLine.usage_date >= start, ChargeLine.usage_date < end, ChargeLine.synthetic.is_(False), ChargeLine.source != REGISTER_SOURCE)
              .group_by(Provider.name, Subscription.external_account_id, Subscription.name,
                        ChargeLine.currency, ChargeLine.usage_date))
     any_covered = set().union(*covered.values())
@@ -136,7 +137,7 @@ def summarize_spend_chart(db: Session, start: date, end: date, *, currency: str,
              .select_from(ChargeLine).join(Provider, ChargeLine.provider_id == Provider.id)
              .outerjoin(Subscription, ChargeLine.subscription_id == Subscription.id)
              .outerjoin(Resource, ChargeLine.resource_id == Resource.id)
-             .where(ChargeLine.usage_date >= start, ChargeLine.usage_date < end, ChargeLine.synthetic.is_(False), ChargeLine.currency == currency)
+             .where(ChargeLine.usage_date >= start, ChargeLine.usage_date < end, ChargeLine.synthetic.is_(False), ChargeLine.source != REGISTER_SOURCE, ChargeLine.currency == currency)
              .group_by(ChargeLine.usage_date, Provider.name, Subscription.external_account_id, Subscription.name,
                        Resource.external_id, Resource.name, Resource.kind, Resource.location))
     if provider:
