@@ -16,12 +16,12 @@ const transport = new DefaultChatTransport({
 })
 
 const suggestions = [
+  'Do we have any risky forecasted items right now?',
+  'Which Azure resources cost the most this month?',
+  'Which deployments are estimated above $50 a month?',
+  'How accurate are the Azure forecasts?',
   'What renews in the next 30 days?',
   'Where can we save money before renewals?',
-  'Which plans have seats nobody uses?',
-  'Who still holds Teams Enterprise seats?',
-  'What did we spend last month, by provider?',
-  'Which subscriptions have no owner?',
 ]
 
 type Timing = Record<string, { start: number; end?: number }>
@@ -94,9 +94,22 @@ function Activity({ message, active, timing }: { message?: UIMessage; active: bo
 
 function Reply({ message, active, timing }: { message: UIMessage; active: boolean; timing: Timing }) {
   const text = message.parts.filter(part => part.type === 'text').map(part => part.type === 'text' ? part.text : '').join('')
+  const sources = new Map<string, string>()
+  for (const part of message.parts) {
+    if (part.type !== 'dynamic-tool' || part.state !== 'output-available') continue
+    const result = part.output as { source?: { href?: unknown; label?: unknown }; error?: unknown } | null
+    const evidence = result?.source
+    if (result?.error || typeof evidence?.href !== 'string' || typeof evidence.label !== 'string') continue
+    if (/^#(?:overview|cloud|predictive-analytics|integrations|renewals|subscriptions)(?:\/[a-z0-9-]+)*$/.test(evidence.href)) {
+      sources.set(evidence.href, evidence.label)
+    }
+  }
   return <div className="ask-reply">
     <Activity message={message} active={active} timing={timing} />
     {text && <Streamdown className="ask-markdown" isAnimating={active} controls={false}>{text}</Streamdown>}
+    {!active && sources.size > 0 && <nav className="flex flex-wrap gap-x-4 gap-y-2" aria-label="Answer sources">
+      {[...sources].map(([href, label]) => <a className="text-button" key={href} href={href}>{label}</a>)}
+    </nav>}
   </div>
 }
 
@@ -110,7 +123,7 @@ function Composer({ value, setValue, onSend, busy, onStop, compact, onNew }: {
   useEffect(() => { input.current?.focus() }, [busy])
   const submit = (event: FormEvent) => { event.preventDefault(); dictation.stop(); onSend(value) }
   return <form className="ask-input" onSubmit={submit}>
-    <textarea ref={input} value={value} rows={compact ? 1 : 2} placeholder={dictation.listening ? 'Listening…' : compact ? 'Reply to Ask' : 'Ask about subscriptions, renewals or spend'}
+    <textarea ref={input} value={value} rows={compact ? 1 : 2} placeholder={dictation.listening ? 'Listening…' : compact ? 'Reply to Ask' : 'Ask about spend, forecasts, deployments or renewals'}
       aria-label="Question" maxLength={1000} onChange={event => setValue(event.target.value)}
       onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); dictation.stop(); onSend(value) } }} />
     <div className="ask-input-bar">
@@ -143,7 +156,7 @@ export function Ask({ name }: { name: string }) {
   const end = useRef<HTMLDivElement>(null)
   const busy = status === 'submitted' || status === 'streaming'
   const hello = useMemo(() => greeting(name.split(' ')[0]), [name])
-  const starters = useMemo(() => [...suggestions].sort(() => Math.random() - 0.5).slice(0, 4), [messages.length === 0])
+  const starters = suggestions.slice(0, 4)
 
   // Remember when each reply and each lookup started and finished, for the step timings.
   const last = messages.at(-1)

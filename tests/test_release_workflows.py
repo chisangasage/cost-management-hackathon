@@ -251,7 +251,7 @@ def test_azure_risk_review_uses_scoped_resource_billing(authenticated_test, work
 
 
 def test_claude_usage_and_costs_use_pagination_and_cents(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_ANALYTICS_KEY", "test-key")
+    monkeypatch.setattr("backend.connectors.software.configuration", lambda _source: ({"analytics_key": "test-key"}, {}))
     start, end = date(2026, 12, 1), date(2026, 12, 3)
 
     def provider(request):
@@ -292,7 +292,7 @@ def test_microsoft_uses_activity_report_without_sending_token_to_download_host(m
 
 
 def test_devops_paginates_and_deduplicates_members(monkeypatch):
-    monkeypatch.setenv("ZIG_AZURE_DEVOPS_ORG", "zig-staging")
+    monkeypatch.setattr("backend.connectors.software.configuration", lambda _source: ({"organization": "zig-staging"}, {}))
     monkeypatch.setattr("backend.connectors.software.service_token", lambda _audience: "devops-test-token")
     member = {"id": "test-user", "lastAccessedDate": "2026-12-01T01:00:00Z",
               "accessLevel": {"accountLicenseType": "express", "licenseDisplayName": "Basic", "status": "active"}}

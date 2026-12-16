@@ -1,7 +1,6 @@
 """Scheduled read-only software licensing, organization usage, and costs."""
 
 import csv
-import os
 import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
@@ -18,6 +17,7 @@ from backend.connectors.microsoft_licenses import read_licenses
 from backend.connectors.openai_costs import OpenAICostConnector
 from backend.database import SessionLocal
 from backend.ingest import import_records
+from backend.integration_settings import IntegrationSettingsError, configuration
 from backend.models import ChargeLine, Provider, Resource, SourceSnapshot, Subscription, UsageDaily, utcnow
 from backend.operational import exclusive_job
 from backend.schemas import ChargeInput, ImportInput
@@ -102,7 +102,8 @@ def _microsoft(client, _start, _end):
 
 
 def _devops(client, _start, end):
-    org = os.getenv("ZIG_AZURE_DEVOPS_ORG", "").strip()
+    settings, _ = configuration("azure-devops")
+    org = settings["organization"]
     if not org:
         raise Unconfigured
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,79}", org):
@@ -136,9 +137,10 @@ def _devops(client, _start, end):
 
 
 def _openai(client, start, end):
-    connector = OpenAICostConnector(client=client)
-    if not connector.health_check():
+    settings, _ = configuration("openai")
+    if not settings["admin_key"]:
         raise Unconfigured
+    connector = OpenAICostConnector(settings["admin_key"], client)
     charges = connector.normalize(connector.fetch(start, end))
     params = {"start_time": int(datetime.combine(start, time(), timezone.utc).timestamp()),
               "end_time": int(datetime.combine(end, time(), timezone.utc).timestamp()), "bucket_width": "1d",
@@ -154,7 +156,8 @@ def _openai(client, start, end):
 
 
 def _claude(client, start, end):
-    key = os.getenv("ANTHROPIC_ANALYTICS_KEY") or os.getenv("ANTHROPIC_ADMIN_KEY")
+    settings, _ = configuration("claude")
+    key = settings["analytics_key"]
     if not key:
         raise Unconfigured
     headers = {"x-api-key": key, "anthropic-version": "2026-10-21", "anthropic-beta": "analytics-usage-cost-2026-08-24"}
@@ -221,12 +224,15 @@ def _remove_invoiced_scopes(db, name, start, end, charges):
                                        row.subscription_external_id) not in invoices]
 
 
-def refresh_software(end: date) -> dict[str, str]:
+def refresh_software(end: date, *, only: str | None = None) -> dict[str, str]:
     statuses = {}
     start = end - timedelta(days=30)
     for source, fetch in (("microsoft365", _microsoft), ("azure-devops", _devops), ("openai", _openai), ("claude", _claude)):
+        if only and source != only:
+            continue
         with exclusive_job("sync-" + source) as acquired:
             if not acquired:
+                statuses[source] = "running"
                 continue
             try:
                 with httpx.Client(timeout=30) as client:
@@ -235,7 +241,9 @@ def refresh_software(end: date) -> dict[str, str]:
             except Unconfigured:
                 status = "not_configured"
             except httpx.HTTPStatusError as exc:
-                status = "access_denied" if exc.response.status_code in {401, 403} else "failed"
+                status = {401: "access_denied", 403: "access_denied", 429: "rate_limited"}.get(exc.response.status_code, "failed")
+            except IntegrationSettingsError:
+                status = "settings_unavailable"
             except (AzureIdentityError, httpx.HTTPError, KeyError, TypeError, ValueError, ArithmeticError):
                 status = "failed"
             with exclusive_job("invoice-reconciliation") as can_publish:

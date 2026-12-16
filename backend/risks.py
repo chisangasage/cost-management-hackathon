@@ -183,7 +183,7 @@ _RESOURCE_ACTIONS = {
 }
 
 
-def _risk_costs(db: Session, kind: str, evidence: dict, user: Principal) -> dict | None:
+def risk_costs(db: Session, kind: str, evidence: dict, user: Principal) -> dict | None:
     currency = evidence.get("currency")
     if not isinstance(currency, str) or len(currency) != 3:
         return None
@@ -277,7 +277,7 @@ def risk_brief(risk_id: str, db: Session = Depends(get_db), user: Principal = De
     if row is None:
         raise HTTPException(404, "Risk was not found.")
     facts = {field: row.evidence[field] for field in _BRIEF_FIELDS if row.evidence.get(field) is not None}
-    costs = _risk_costs(db, row.kind, row.evidence, user)
+    costs = risk_costs(db, row.kind, row.evidence, user)
     resources = [resource for resource in (costs or {}).get("resources", [])[:12] if resource["amount"] > 0]
     # Give the model cost evidence with local references in place of resource names and IDs.
     candidates = [{"resource": index, "kind": item["kind"], "reported_cost": item["amount"]} for index, item in enumerate(resources)]

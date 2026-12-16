@@ -2,9 +2,10 @@
 
 import os
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Literal
+from typing import Iterator, Literal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
@@ -22,6 +23,22 @@ from forecasting.deployment_changes import SERVICE_NAMES
 router = APIRouter()
 SpendDimension = Literal["service", "location", "resource", "group", "subscription", "vendor"]
 SpendPeriod = Literal["month", "7", "30", "90"]
+ResourceSpendPeriod = Literal["month", "last_month", "7", "30", "90"]
+
+
+@dataclass(frozen=True)
+class ReportedCharge:
+    day: str
+    provider: str
+    account: str
+    account_name: str | None
+    group: str
+    resource: str
+    name: str | None
+    kind: str | None
+    location: str | None
+    amount: Decimal
+    source: str
 
 
 def source_summary(provider: str, subscription_id: str | None, subscription: str | None, status: str | None = None) -> dict:
@@ -92,7 +109,7 @@ def workspace_spend(db: Session = Depends(get_db)):
 def _breakdown_key(dimension: SpendDimension, provider: str, account: str, account_name: str, group: str,
                    resource: str, name: str, kind: str, location: str) -> tuple[str, str]:
     if dimension == "service":
-        service = SERVICE_NAMES.get((kind or "").casefold(), kind) or ("Azure service unavailable" if provider == "Azure" else provider)
+        service = azure_service(kind) if provider == "Azure" else provider
         return service, service
     if dimension == "location":
         label = "Global" if location == "global" else location or "Location unavailable"
@@ -106,31 +123,35 @@ def _breakdown_key(dimension: SpendDimension, provider: str, account: str, accou
     return provider, provider
 
 
-def summarize_spend_chart(db: Session, start: date, end: date, *, currency: str, dimension: SpendDimension,
-                          provider: str = "", subscription: str = "", accounts: dict[str, str]) -> dict:
+def azure_service(kind: str | None) -> str:
+    return SERVICE_NAMES.get((kind or "").casefold(), kind) or "Azure service unavailable"
+
+
+def _azure_scope(resource: str) -> tuple[str, str, str]:
+    path = resource.casefold().split("/")
+    account = path[2] if len(path) > 2 and path[1] == "subscriptions" else ""
+    group = path[4] if account and len(path) > 4 and path[3] == "resourcegroups" else ""
+    provider_path = resource.casefold().rsplit("/providers/", 1)
+    parts = provider_path[-1].split("/") if len(provider_path) == 2 else []
+    return account, group, "/".join(parts[:1] + parts[1::2])
+
+
+def _spend_charges(db: Session, start: date, end: date, *, currency: str, provider: str,
+                   subscription: str, accounts: dict[str, str]) -> Iterator[ReportedCharge]:
     charges = []
     covered = {}
     if provider in {"", "Azure"} and billing_store.available():
         account_ids = [subscription] if subscription else list(accounts) or None
         charges, covered = billing_store.charge_snapshot(account_ids, currency, start, end)
-    groups = defaultdict(lambda: defaultdict(Decimal))
-    names = {}
-    details = {}
-
-    def add(day, vendor, account, account_name, group, resource, name, kind, location, amount):
-        key, title = _breakdown_key(dimension, vendor, account, account_name, group, resource, name, kind, location)
-        names[key] = title
-        details[key] = (group or account_name or provider) if dimension == "resource" and resource else account_name if dimension == "group" and group else None
-        groups[key][day] += amount
-
     if charges:
-        inventory = {key: (name, kind, location) for key, name, kind, location in db.execute(
+        inventory = {key.casefold(): (name, kind, location) for key, name, kind, location in db.execute(
             select(Resource.external_id, Resource.name, Resource.kind, Resource.location).join(Provider).where(
                 Provider.name == "Azure", Resource.synthetic.is_(False)))}
         for account, day, group, resource, amount in charges:
-            fallback_type = resource.rsplit("/providers/", 1)[-1].split("/") if "/providers/" in resource else []
-            name, kind, location = inventory.get(resource, (resource.rsplit("/", 1)[-1], "/".join(fallback_type[:1] + fallback_type[1::2]), None))
-            add(day, "Azure", account, accounts.get(account, account), group, resource, name, kind, location, amount)
+            _, resource_group, resource_kind = _azure_scope(resource)
+            name, kind, location = inventory.get(resource.casefold(), (resource.rsplit("/", 1)[-1], None, None))
+            yield ReportedCharge(day, "Azure", account, accounts.get(account, account), resource_group or group, resource,
+                                 name, resource_kind if kind in {None, "", "unknown"} else kind, location, amount, "cost_management")
 
     query = (select(ChargeLine.usage_date, Provider.name, Subscription.external_account_id, Subscription.name,
                     Resource.external_id, Resource.name, Resource.kind, Resource.location, func.sum(ChargeLine.amount))
@@ -148,18 +169,62 @@ def summarize_spend_chart(db: Session, start: date, end: date, *, currency: str,
     for day, vendor, account, account_name, resource, name, kind, location, amount in db.execute(query):
         day_key = day.isoformat()
         azure = vendor == "Azure"
-        account = (account or "").lower() if azure else ""
+        resource = resource or ""
+        resource_account, group, resource_kind = _azure_scope(resource) if azure else ("", "", "")
+        account = (account or resource_account).lower() if azure else ""
         if azure and day_key in (covered.get(account, set()) if account else any_covered):
             continue
-        arm_path = (resource or "").lower().split("/")
-        group = arm_path[4] if azure and len(arm_path) > 4 and arm_path[3] == "resourcegroups" else ""
-        add(day_key, vendor, account, accounts.get(account, account_name) if azure else "", group,
-            resource or "", name, kind if azure else "", location, amount)
+        yield ReportedCharge(day_key, vendor, account, accounts.get(account, account_name or account) if azure else "",
+                             group, resource, name, (resource_kind if kind in {None, "", "unknown"} else kind) if azure else "",
+                             location, amount, "imported")
+
+
+def summarize_spend_chart(db: Session, start: date, end: date, *, currency: str, dimension: SpendDimension,
+                          provider: str = "", subscription: str = "", accounts: dict[str, str]) -> dict:
+    groups = defaultdict(lambda: defaultdict(Decimal))
+    names = {}
+    details = {}
+    for charge in _spend_charges(db, start, end, currency=currency, provider=provider, subscription=subscription, accounts=accounts):
+        key, title = _breakdown_key(dimension, charge.provider, charge.account, charge.account_name, charge.group,
+                                    charge.resource, charge.name, charge.kind, charge.location)
+        names[key] = title
+        details[key] = (charge.group or charge.account_name or charge.provider) if dimension == "resource" and charge.resource else (
+            charge.account_name if dimension == "group" and charge.group else None)
+        groups[key][charge.day] += charge.amount
 
     series = [{"id": key, "name": names[key], "detail": details[key], "total": float(sum(daily.values())),
                "daily": {day: float(amount) for day, amount in daily.items()}} for key, daily in groups.items()]
     return {"from_date": start, "through_date": end - timedelta(days=1), "currency": currency,
             "series": sorted(series, key=lambda item: (-item["total"], item["name"].casefold(), item["id"]))}
+
+
+def summarize_azure_resource_spend(db: Session, start: date, end: date, *, currency: str, accounts: dict[str, str]) -> dict:
+    costs = defaultdict(lambda: defaultdict(Decimal))
+    sources = defaultdict(set)
+    metadata: dict[tuple[str, str, str], ReportedCharge] = {}
+    for charge in _spend_charges(db, start, end, currency=currency, provider="Azure", subscription="", accounts=accounts):
+        resource = charge.resource.casefold()
+        key = (charge.account, "" if resource else charge.group.casefold(), resource)
+        previous = metadata.get(key)
+        if previous is None or (not previous.location and charge.location):
+            metadata[key] = charge
+        costs[key][charge.day] += charge.amount
+        sources[key].add(charge.source)
+
+    rows = []
+    for key, daily in costs.items():
+        charge = metadata[key]
+        rows.append({"id": ":".join(key), "resource_id": charge.resource or None,
+                     "name": charge.name or charge.resource.rsplit("/", 1)[-1] or "Charges without a resource ID",
+                     "subscription_id": charge.account or None, "subscription": charge.account_name or None,
+                     "resource_group": charge.group or None, "service": azure_service(charge.kind) if charge.kind else None,
+                     "resource_type": charge.kind or None, "region": charge.location or None,
+                     "total": float(sum(daily.values())), "last_reported_date": max(daily),
+                     "daily": {day: float(amount) for day, amount in sorted(daily.items())},
+                     "sources": sorted(sources[key])})
+    return {"from_date": start, "through_date": end - timedelta(days=1), "currency": currency,
+            "rows": sorted(rows, key=lambda row: (-row["total"], row["name"].casefold(),
+                                                   row["subscription_id"] or "", row["resource_id"] or ""))}
 
 
 @router.get("/intelligence/workspace-spend/chart")
@@ -171,6 +236,17 @@ def workspace_spend_chart(currency: str = Query("USD", pattern="^[A-Z]{3}$"), di
     return summarize_spend_chart(db, start, end, currency=currency, dimension=dimension, provider=provider,
                                  subscription=subscription.lower(), accounts=azure_accounts())
 
+
+@router.get("/intelligence/workspace-spend/azure-resources")
+def azure_resource_spend(currency: str = Query("USD", pattern="^[A-Z]{3}$"), period: ResourceSpendPeriod = "month",
+                         db: Session = Depends(get_db)):
+    end = datetime.now(timezone.utc).date()
+    if period == "last_month":
+        end = end.replace(day=1)
+        start = (end - timedelta(days=1)).replace(day=1)
+    else:
+        start = end.replace(day=1) if period == "month" else end - timedelta(days=int(period))
+    return {"period": period, **summarize_azure_resource_spend(db, start, end, currency=currency, accounts=azure_accounts())}
 
 @router.get("/intelligence/microsoft-licenses")
 def microsoft_licenses(db: Session = Depends(get_db)):

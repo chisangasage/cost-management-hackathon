@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useId, useRef, useState, type PointerEvent } from 'react'
 import { X } from 'lucide-react'
 import { DataNotice } from '../../WorkspaceData'
 import { api, formatDate, money } from '../../subscriptions'
@@ -18,7 +18,10 @@ type Slice = { id: string; name: string; detail: string | null; total: number; c
 
 const compactDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })
 
-function DailyTrend({ data, series, selected }: { data: SpendChart; series: Series[]; selected: string }) {
+export function DailyTrend({ data, series, selected }: {
+  data: Pick<SpendChart, 'from_date' | 'through_date' | 'currency'>; series: Pick<Series, 'daily'>[]; selected: string
+}) {
+  const titleId = useId()
   const plot = useRef<SVGSVGElement>(null)
   const [width, setWidth] = useState(600)
   const [inspecting, setInspecting] = useState<number | null>(null)
@@ -60,9 +63,9 @@ function DailyTrend({ data, series, selected }: { data: SpendChart; series: Seri
     const position = (event.clientX - bounds.left) / bounds.width * width
     setInspecting(Math.max(0, Math.min(points.length - 1, Math.round((position - left) * (points.length - 1) / (right - left)))))
   }
-  return <section className="spend-trend" aria-labelledby="spend-trend-title">
+  return <section className="spend-trend" aria-labelledby={titleId}>
     <header className="spend-chart-heading">
-      <div><h3 id="spend-trend-title">Daily spend</h3><p>{selected || 'All matching charges'}</p></div>
+      <div><h3 id={titleId}>Daily spend</h3><p>{selected || 'All matching charges'}</p></div>
       {point && <output className="spend-day" aria-live="polite"><small>{formatDate(point.day)}</small>
         <strong>{point.amount === null ? 'No charge records' : money(point.amount, data.currency)}</strong></output>}
     </header>

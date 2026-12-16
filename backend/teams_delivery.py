@@ -3,32 +3,30 @@
 import os
 from datetime import date, timedelta
 from hashlib import sha256
-from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select
 
 from backend.connectors.azure_identity import AzureIdentityError, service_token
 from backend.database import SessionLocal
+from backend.integration_settings import configuration, validate_workflow_url
 from backend.models import RenewalDelivery, Subscription, utcnow
 from backend.operational import exclusive_job
 from backend.subscription_records import contracts, renewal_status
 
 
-def verified() -> bool:
+def verified(db=None) -> bool:
+    _, settings = configuration("teams", db)
+    return _enabled(settings)
+
+
+def _enabled(settings: dict) -> bool:
+    if settings.get("encrypted"):
+        return bool(settings.get("enabled") and settings.get("verified_at"))
     return os.getenv("ZIG_TEAMS_RENEWAL_ENABLED") == "1" and os.getenv("TEAMS_DELIVERY_VERIFIED") == "1"
 
 
-def _workflow():
-    url = os.getenv("ZIG_TEAMS_RENEWAL_WORKFLOW_URL", "")
-    hostname = urlsplit(url).hostname or ""
-    if not url.startswith("https://") or not hostname.endswith((".api.powerplatform.com", ".logic.azure.com")):
-        raise ValueError("Configure an authenticated Teams renewal workflow.")
-    return url
-
-
-def queue_renewals(today: date):
-    finance = os.getenv("ZIG_TEAMS_FINANCE_RECIPIENT", "").strip()
+def queue_renewals(today: date, finance: str):
     with SessionLocal.begin() as db:
         for record in contracts(db):
             status = renewal_status(record, today)
@@ -86,10 +84,12 @@ def _send(client, endpoint, payload):
     return "failed", {"http_status": status}
 
 
-def deliver_renewals(today: date, *, destination_override: str | None = None):
-    if not verified() and not destination_override:
+def deliver_renewals(today: date, *, destination_override: str | None = None, workflow_override: str | None = None):
+    settings, record = configuration("teams")
+    if not destination_override and not _enabled(record):
         return {"status": "disabled"}
-    endpoint = _workflow()
+    endpoint = workflow_override if destination_override and workflow_override else settings["workflow_url"]
+    validate_workflow_url(endpoint)
     results = {}
     with exclusive_job("teams-renewal-delivery") as acquired:
         if not acquired:
@@ -101,7 +101,7 @@ def deliver_renewals(today: date, *, destination_override: str | None = None):
                                                          "subscription": "Cost Management staging test", "renewal_date": today.isoformat(),
                                                          "url": os.getenv("ZIG_PUBLIC_ORIGIN", "")})
                 return {"status": status, **detail}
-        queue_renewals(today)
+        queue_renewals(today, settings["finance_recipient"])
         with SessionLocal.begin() as db:
             stale = db.scalars(select(RenewalDelivery).where(RenewalDelivery.status == "sending",
                                                             RenewalDelivery.updated_at < utcnow() - timedelta(minutes=5)))

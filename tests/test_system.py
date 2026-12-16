@@ -202,10 +202,19 @@ def test_live_spend_chart_keeps_resource_dimensions_and_excludes_duplicate_impor
             location = summarize_spend_chart(db, first, end, dimension="location", **filters)["series"]
             service = summarize_spend_chart(db, first, end, dimension="service", **filters)["series"]
             resource_chart = summarize_spend_chart(db, first, end, dimension="resource", **filters)["series"]
+            monitor = workspace_spend.summarize_azure_resource_spend(db, first, end, currency="USD", accounts=filters["accounts"])
         assert [(row["name"], row["total"]) for row in location] == [("centralus", 35), ("Location unavailable", -5)]
         assert location[0]["daily"] == {first.isoformat(): 30.25, next_day.isoformat(): 4.75}
         assert service[0]["name"] == "Storage"
         assert resource_chart[0]["name"] == "Store" and resource_chart[0]["detail"] == "dev"
+        assert sum(row["total"] for row in monitor["rows"]) == 180
+        resource = next(row for row in monitor["rows"] if row["resource_id"])
+        assert (resource["name"], resource["resource_group"], resource["subscription"], resource["service"], resource["region"]) == (
+            "Store", "dev", "Engineering", "Storage", "centralus")
+        assert resource["total"] == 35 and resource["last_reported_date"] == next_day.isoformat()
+        assert resource["sources"] == ["cost_management", "imported"]
+        assert [(row["subscription"], row["total"]) for row in monitor["rows"] if not row["resource_id"]] == [
+            ("Other", 150), ("Engineering", -5)]
     finally:
         app.dependency_overrides.clear()
 

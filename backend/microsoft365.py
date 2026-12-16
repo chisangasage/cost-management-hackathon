@@ -24,6 +24,7 @@ from backend.connectors.azure_identity import AzureIdentityError, graph_token
 from backend.operational import business_date, exclusive_job
 from backend.directory import record_run, run_payload, sync_directory
 from backend.database import get_db
+from backend.integration_settings import IntegrationSettingsError, configuration
 from backend.models import Provider, Subscription, SubscriptionEvent, SubscriptionSeat, utcnow
 from backend.recurring_charges import rebuild_charges
 from backend.renewals import enqueue_renewals
@@ -98,8 +99,12 @@ class GraphError(RuntimeError):
     """A Graph problem that is safe to show in the workspace."""
 
 
-def graph_configured() -> bool:
-    return all(os.getenv(name) for name in ("MSAI_AZURE_TENANT_ID", "MSAI_AZURE_CLIENT_ID", "MSAI_AZURE_CLIENT_SECRET"))
+def graph_configured(db: Session | None = None) -> bool:
+    try:
+        configured, _ = configuration("microsoft365", db)
+        return all(configured.values())
+    except IntegrationSettingsError:
+        return False
 
 
 def _graph_token() -> str:
@@ -137,7 +142,7 @@ def fetch_tenant_licenses(client: httpx.Client) -> dict:
     try:
         skus = _get_all(client, f"{GRAPH}/subscribedSkus")
     except PermissionError:
-        raise GraphError("Grant the service principal Organization.Read.All with admin consent to read license plans.") from None
+        raise GraphError("Grant the service principal LicenseAssignment.Read.All with admin consent to read license plans.") from None
     warnings = []
     try:
         commercial = _get_all(client, f"{GRAPH}/directory/subscriptions")
@@ -239,8 +244,8 @@ def apply_licenses(db: Session, data: dict, today: date) -> dict:
 
 def sync_microsoft365(db: Session, today: date | None = None) -> dict:
     """Sync plans, seats and the people directory, and record the run either way."""
-    if not graph_configured():
-        raise GraphError("Microsoft 365 isn't connected. Add the service principal to the env file.")
+    if not graph_configured(db):
+        raise GraphError("Microsoft 365 needs an authorized Microsoft Entra connection.")
     try:
         with httpx.Client(timeout=45, headers={"Authorization": f"Bearer {_graph_token()}"}) as client:
             data = fetch_tenant_licenses(client)
@@ -299,7 +304,7 @@ router = APIRouter(tags=["microsoft 365"])
 
 @router.get("/m365/status", dependencies=[Depends(require_workspace)])
 def status(db: Session = Depends(get_db)):
-    return {"available": graph_configured(), "sync": run_payload(db, SYNC_KIND),
+    return {"available": graph_configured(db), "sync": run_payload(db, SYNC_KIND),
             "next_sync_hours": 24, "teams_configured": bool(os.getenv("ZIG_RENEWALS_TEAMS_WEBHOOK_URL"))}
 
 

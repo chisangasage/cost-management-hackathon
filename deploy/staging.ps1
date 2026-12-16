@@ -25,7 +25,7 @@ foreach ($setting in @('DATABASE_URL', 'ZIG_SESSION_KEY')) {
 foreach ($setting in @('ZIG_PUBLIC_ORIGIN', 'ZIGOS_API_BASE_URL', 'ZIGOS_FRONTEND_BASE_URL', 'ZIGOS_APP_SLUG', 'ZIG_AZURE_TENANT_ID', 'ZIG_AZURE_SUBSCRIPTION_ROSTER')) {
     if ([string]::IsNullOrWhiteSpace($releaseSettings[$setting])) { throw "Set $setting in the staging settings file." }
 }
-foreach ($setting in @('MSAI_AZURE_CLIENT_SECRET', 'OPENAI_ADMIN_KEY', 'ANTHROPIC_ANALYTICS_KEY', 'AZURE_OPENAI_API_KEY', 'ZIG_TEAMS_RENEWAL_WORKFLOW_URL', 'ZIG_RENEWALS_TEAMS_WEBHOOK_URL')) {
+foreach ($setting in @('MSAI_AZURE_CLIENT_SECRET', 'OPENAI_ADMIN_KEY', 'ANTHROPIC_ANALYTICS_KEY', 'AZURE_OPENAI_API_KEY', 'ZIG_TEAMS_RENEWAL_WORKFLOW_URL', 'ZIG_RENEWALS_TEAMS_WEBHOOK_URL', 'ZIG_INTEGRATIONS_KEY')) {
     if ($releaseSettings[$setting] -and $releaseSettings[$setting] -notmatch '^@Microsoft\.KeyVault\(') {
         throw "Use a Key Vault reference for $setting."
     }

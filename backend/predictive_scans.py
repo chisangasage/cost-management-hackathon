@@ -216,6 +216,10 @@ def forecast_accuracy():
 @router.get("")
 def scan_status():
     ensure_automatic_schedule(store, time.time())
+    return scan_snapshot()
+
+
+def scan_snapshot():
     with store.state() as state:
         schedule = state.get("schedule")
         if schedule and schedule["ends_at"] <= time.time():

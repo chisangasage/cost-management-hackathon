@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ArrowUpRight, Download, RefreshCw } from 'lucide-react'
+import { ArrowUpRight, Download, Plus, RefreshCw } from 'lucide-react'
 import { api, formatDate, jsonRequest, label, money, type Subscription } from './subscriptions'
+import { ConnectionSetup, connectionStatus, connectionSummary, syncProvider, type Connection, type ConnectionId } from './features/integrations/ConnectionSetup'
 
 export function useData<T>(path: string) {
   const [result, setResult] = useState<T | null>(null)
@@ -102,11 +103,11 @@ export function LinkedEvidence({ row }: { row: Subscription }) {
 }
 
 type IntegrationData = {
-  sources: Source[]; azure: { id: string; name: string; groups: number | null; issues: string[] }[];
+  sources: Connection[]; azure: { id: string; name: string; groups: number | null; issues: string[] }[];
   azure_billing: { subscription_id: string; subscription: string; status: string; last_reported_date: string | null; queried_days: number }[];
   job: { status?: string; finished_at?: string; reports?: string[]; issues?: Record<string, string>;
     azure?: { subscription_id: string; name: string; status: string; cost_through?: string }[] };
-  teams: { configured: boolean; enabled: boolean };
+  teams: Connection; worker_enabled: boolean;
 }
 
 type InvoicePreview = { rows: number; provisional_overlap: number; invoice_overlap: number }
@@ -161,6 +162,23 @@ export function Integrations({ canManage }: { canManage: boolean }) {
   const [pending, setPending] = useState(false)
   const [action, setAction] = useState('')
   const [actionError, setActionError] = useState('')
+  const [selected, setSelected] = useState<ConnectionId | null>(null)
+  const [overrides, setOverrides] = useState<Partial<Record<ConnectionId, Connection>>>({})
+  const [syncing, setSyncing] = useState<ConnectionId | null>(null)
+  const update = (connection: Connection) => setOverrides(previous => ({ ...previous, [connection.id]: connection }))
+  function reload() {
+    setOverrides({})
+    data.refresh()
+  }
+  async function syncOne(connection: Connection) {
+    setSyncing(connection.id); setAction(''); setActionError('')
+    try {
+      const updated = await syncProvider(connection.id)
+      update(updated)
+      setAction(`${connection.name} · ${connectionStatus(updated.status)}`)
+    } catch (error) { setActionError((error as Error).message) }
+    finally { setSyncing(null) }
+  }
   async function sync() {
     setPending(true); setAction(''); setActionError('')
     try {
@@ -171,26 +189,40 @@ export function Integrations({ canManage }: { canManage: boolean }) {
     finally { setPending(false) }
   }
   if (!data.result) return <DataNotice error={data.error} retry={data.refresh} />
-  const { sources, azure, azure_billing: billing, job, teams } = data.result
+  const { sources, azure, azure_billing: billing, job, teams, worker_enabled: workerEnabled } = data.result
+  const connections = [...sources, teams].map(connection => overrides[connection.id] ?? connection)
   const accounts = new Map(azure.map(row => [row.id, row]))
   for (const row of job.azure ?? []) if (!accounts.has(row.subscription_id)) accounts.set(row.subscription_id,
     { id: row.subscription_id, name: row.name, groups: null, issues: [] })
   return <div className="stack">
     <section className="panel">
-      <div className="panel-heading"><div><h2>Source status</h2>
-        <p>{job.finished_at ? `Last refresh ${formatDate(job.finished_at)} · ${label(job.status ?? 'unknown')}` : 'Source updates appear after the first worker run.'}</p>
-      </div><div className="inline-actions"><button className="button secondary" onClick={data.refresh}><RefreshCw size={15} /> Reload status</button>
-        {canManage && <button className="button primary" disabled={pending || ['queued', 'running'].includes(job.status ?? '')} onClick={() => void sync()}>Run refresh</button>}</div></div>
+      <div className="panel-heading integration-heading"><div><h2>Connections</h2>
+        <p>{job.finished_at ? `Last workspace refresh ${formatDate(job.finished_at)} · ${label(job.status ?? 'unknown')}` : 'Connect billing, license, and notification sources.'}</p>
+      </div><div className="inline-actions"><button className="button secondary" disabled={!!syncing} onClick={reload}><RefreshCw size={15} /> Reload status</button>
+        {canManage && workerEnabled && <button className="button secondary" disabled={pending || !!syncing || ['queued', 'running'].includes(job.status ?? '')} onClick={() => void sync()}>Run refresh</button>}
+        {canManage && <button className="button primary" disabled={!!syncing} onClick={() => setSelected(connections.find(row => !row.configured)?.id ?? 'microsoft365')}><Plus size={16} /> Add integration</button>}
+      </div></div>
       {action && <p className="notice" role="status">{action}</p>}
       {actionError && <p className="notice error" role="alert">{actionError}</p>}
       {Object.values(job.issues ?? {}).map(issue => <p className="notice warning" key={issue}>{issue}</p>)}
-      {sources.map(source => <div className="history-row" key={source.id}><div><strong>{source.name}</strong>
-        <small>{source.succeeded_at ? `Last successful sync ${formatDate(source.succeeded_at)}` : 'No synced evidence yet'}</small>
-        {source.evidence.tokens !== undefined && <small>{source.evidence.tokens.toLocaleString()} tokens · {source.evidence.coverage} · through {formatDate(source.evidence.through ?? null)}</small>}
-        {source.evidence.activity_status && source.evidence.activity_status !== 'current' && <small>Activity report {label(source.evidence.activity_status).toLowerCase()}</small>}
-      </div><DataStatus value={source.status} /></div>)}
-      <div className="history-row"><div><strong>Microsoft Teams</strong><small>Owner reminders and Finance escalation</small></div>
-        <DataStatus value={teams.enabled ? 'enabled' : teams.configured ? 'awaiting_verification' : 'not_configured'} /></div>
+      {connections.map(source => <div className="history-row integration-row" key={source.id}>
+        <div><strong>{source.name}</strong><small>{connectionSummary(source.id)}</small>
+          {source.succeeded_at && <small>Last synced {formatDate(source.succeeded_at)}{source.evidence.plans !== undefined && ` · ${source.evidence.plans} plans`}</small>}
+          {source.evidence.tokens !== undefined && <small>{source.evidence.tokens.toLocaleString()} tokens · through {formatDate(source.evidence.through ?? null)}</small>}
+          {source.message && <small className="warning-text">{source.message}</small>}
+          {source.evidence.activity_status && source.evidence.activity_status !== 'current' && <small>Activity report {label(source.evidence.activity_status).toLowerCase()}</small>}
+        </div><div className="inline-actions integration-actions">
+          <span className={`chip ${['current', 'enabled', 'verified'].includes(source.status) ? 'good' :
+            ['partial', 'failed', 'stale', 'access_denied', 'rate_limited', 'settings_unavailable'].includes(source.status) ? 'warning' : ''}`}
+            role="status">{connectionStatus(source.status)}</span>
+          {source.id === 'microsoft365' && !!source.succeeded_at && <a className="text-button" href="#cloud/microsoft-365">View plans <ArrowUpRight size={14} /></a>}
+          {canManage && source.configured && source.id !== 'teams' && <button className="button secondary" disabled={!!syncing}
+            onClick={() => void syncOne(source)}><RefreshCw size={14} className={syncing === source.id ? 'animate-spin' : undefined} />
+            {syncing === source.id ? 'Syncing…' : 'Sync now'}</button>}
+          {canManage && <button className="button secondary" disabled={!!syncing} aria-label={`${source.configured ? 'Manage' : 'Set up'} ${source.name}`}
+            onClick={() => setSelected(source.id)}>{source.configured ? 'Manage' : 'Set up'}</button>}
+        </div>
+      </div>)}
     </section>
     <section className="panel">
       <div className="panel-heading"><div><h2>Azure subscription coverage</h2><p>Inventory and billing for enabled subscriptions in The Zig tenant.</p></div></div>
@@ -206,6 +238,7 @@ export function Integrations({ canManage }: { canManage: boolean }) {
       </tbody></table></div> : <p className="empty">Run the first Azure refresh to see coverage.</p>}
     </section>
     {canManage && <InvoiceUpload />}
+    {selected && <ConnectionSetup initial={selected} connections={connections} onUpdate={update} onClose={() => setSelected(null)} />}
     {!!job.reports?.length && <section className="panel"><div className="panel-heading"><h2>Management reports</h2></div><div className="action-links">
       {['daily', 'weekly', 'monthly'].map(period => <a className="text-button" key={period} download={`zig-cost-${period}.json`}
         href={`${import.meta.env.DEV ? '/api' : ''}/reports/${period}`}><Download size={15} /> {label(period)} JSON</a>)}

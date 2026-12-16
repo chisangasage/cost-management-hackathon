@@ -35,6 +35,12 @@ Use **Renewals** to compare the next 12 months of scheduled bills by currency an
 
 The optional renewal summary channel uses `ZIG_RENEWALS_TEAMS_WEBHOOK_URL` and `ZIG_RENEWALS_TEAMS_DESTINATION`. Individual renewal messages continue to use the verified Teams workflow.
 
+## Set up integrations
+
+Open **Integrations → Add integration** and select a provider. Integration administrators can save credentials and sync each source individually. Microsoft 365 can use its existing Entra settings. Azure DevOps and Teams use the workspace Entra service principal. The Teams form sends a test to the Finance recipient on request. Enable reminders after the workflow confirms delivery.
+
+Saved connection settings are encrypted and available to the API and worker. Hosted deployments use `ZIG_INTEGRATIONS_KEY` when set and otherwise derive an encryption key from `ZIG_SESSION_KEY`. Keep the configured key available when moving the database or rotating session keys. Local-only workspaces without these keys generate an ignored `.integration-key` in their data directory.
+
 ## Prepare Azure costs and evaluate forecasts
 
 The batch job takes the categorized Azure cost CSV and its matching coverage CSV. It validates the source, aggregates observed historical charges by subscription, resource group, currency and day, and saves the model table to `data/forecasting/daily_costs_model.csv`. Provisional charges and unobserved days are excluded. The source files and the live dashboard database are read separately.

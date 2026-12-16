@@ -1,29 +1,35 @@
 """Source health, verified finance inputs, and scoped license evidence."""
 
 import os
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from io import StringIO
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from backend.auth import Principal, current_user, require_integrations, require_operator, require_workspace
 from backend.connectors.csv_costs import parse_cost_csv
-from backend.connectors.software import SOURCES
+from backend.connectors.software import SOURCES, refresh_software
 from backend.database import DATA_MODE, get_db
 from backend.ingest import import_records
+from backend.integration_settings import (
+    ENTRA_FIELDS, IntegrationSettingsError, configuration, enable_teams, record_teams_test, save_configuration,
+)
+from backend.microsoft365 import SYNC_KIND, sync_now as sync_microsoft365
+from backend.directory import run_payload
 from backend.models import ChargeLine, CreditPool, OperationState, Provider, RenewalDelivery, Resource, SourceSnapshot, Subscription, utcnow
 from backend.operational import business_date, exclusive_job, state_record
 from backend.predictive_scans import store
 from backend.schemas import ImportInput
 from backend.subscription_records import get_contract
-from backend.teams_delivery import verified
+from backend.teams_delivery import deliver_renewals, verified
 
 router = APIRouter()
+Connection = Literal["microsoft365", "azure-devops", "openai", "claude", "teams"]
 
 
 def _snapshot(row: SourceSnapshot | None, source: str, name: str) -> dict:
@@ -31,20 +37,134 @@ def _snapshot(row: SourceSnapshot | None, source: str, name: str) -> dict:
     if row and status == "current" and row.succeeded_at and (business_date() - row.succeeded_at.date()).days > 2:
         status = "stale"
     return {"id": source, "name": name, "status": status, "checked_at": row.checked_at if row else None,
-            "succeeded_at": row.succeeded_at if row else None, "evidence": row.evidence if row else {}}
+            "succeeded_at": row.succeeded_at if row else None, "evidence": dict(row.evidence or {}) if row else {}}
+
+
+def connection_status(db: Session, source: Connection, snapshot: SourceSnapshot | None = None) -> dict:
+    if source == "teams":
+        name = "Microsoft Teams"
+    else:
+        name = SOURCES[source]
+    result = _snapshot(snapshot, source, name)
+    try:
+        settings, record = configuration(source, db)
+    except IntegrationSettingsError:
+        return {**result, "status": "settings_unavailable", "configured": False,
+                "saved": True, "message": "The workspace could not unlock saved connection settings."}
+    configured = bool(settings["workflow_url"]) if source == "teams" else all(settings.values())
+    result.update(configured=configured, saved=bool(record.get("encrypted")),
+                  fields_set=[name for name, value in settings.items() if value], message=None)
+    if source in {"azure-devops", "teams"}:
+        result["identity_configured"] = all(os.getenv(key) for key in ENTRA_FIELDS.values())
+    if source == "teams":
+        enabled = configured and verified(db)
+        result.update(enabled=enabled, test_status=record.get("test_status"), checked_at=record.get("tested_at"),
+                      delivery_verified=bool(record.get("verified_at")),
+                      status="enabled" if enabled else "verified" if record.get("verified_at") else
+                      "awaiting_verification" if configured else "not_configured")
+        return result
+    if source == "microsoft365":
+        graph = run_payload(db, SYNC_KIND)
+        last_success = graph["last_success_at"]
+        if last_success:
+            result["succeeded_at"] = datetime.fromisoformat(last_success)
+            result["evidence"] = {**result["evidence"], **(graph["detail"] or {})}
+        if graph["last_attempt_at"]:
+            result["checked_at"] = datetime.fromisoformat(graph["last_attempt_at"])
+            if graph["last_error"]:
+                result.update(status="failed", message=graph["last_error"])
+            elif last_success:
+                result["status"] = "partial" if (graph["detail"] or {}).get("warnings") else "current"
+    if not configured:
+        result["status"] = "not_configured"
+    elif record.get("updated_at") and (not result["checked_at"] or
+             result["checked_at"].replace(tzinfo=utcnow().tzinfo) < datetime.fromisoformat(record["updated_at"])):
+        result["status"] = "ready_to_sync"
+    elif result["succeeded_at"] and result["status"] == "current" and (business_date() - result["succeeded_at"].date()).days > 2:
+        result["status"] = "stale"
+    if not result["message"]:
+        result["message"] = {
+            "access_denied": "The provider refused access. Check the credential and its permissions.",
+            "rate_limited": "The provider limited requests. Try syncing again later.",
+            "failed": "The provider sync failed. Check the settings and try again.",
+        }.get(result["status"])
+    return result
 
 
 @router.get("/integrations", dependencies=[Depends(require_workspace)])
 def integrations(db: Session = Depends(get_db)):
     snapshots = {row.source: row for row in db.scalars(select(SourceSnapshot))}
-    rows = [_snapshot(snapshots.get(key), key, name) for key, name in SOURCES.items()]
+    rows = [connection_status(db, key, snapshots.get(key)) for key in SOURCES]
+    teams = connection_status(db, "teams")
     with store.state() as state:
         scan = state.get("last_scan") or {}
     with state_record("daily-job") as job:
         return {"sources": rows, "azure": scan.get("subscriptions", []),
                 "azure_billing": scan.get("billing_coverage", []), "job": dict(job),
-                "teams": {"configured": bool(os.getenv("ZIG_TEAMS_RENEWAL_WORKFLOW_URL")), "enabled": verified()},
+                "teams": teams,
+                "worker_enabled": os.getenv("ZIG_EXTERNAL_WORKER") == "1",
                 "data_mode": DATA_MODE}
+
+
+@router.put("/integrations/connections/{source}")
+async def save_connection(source: Connection, request: Request, db: Session = Depends(get_db),
+                          user: Principal = Depends(require_integrations)):
+    try:
+        body = await request.body()
+        if len(body) > 24000:
+            raise IntegrationSettingsError("Connection settings are too large.")
+        payload = await request.json()
+        if not isinstance(payload, dict) or any(not isinstance(value, str) for value in payload.values()):
+            raise IntegrationSettingsError("Enter valid connection settings.")
+        save_configuration(source, payload, user.id)
+    except ValueError as exc:
+        message = str(exc) if isinstance(exc, IntegrationSettingsError) else "Enter valid connection settings."
+        raise HTTPException(422, message) from None
+    return connection_status(db, source, db.get(SourceSnapshot, source))
+
+
+@router.post("/integrations/connections/{source}/sync", dependencies=[Depends(require_integrations)])
+def sync_connection(source: Connection, db: Session = Depends(get_db)):
+    if source == "teams":
+        raise HTTPException(422, "Use Send test for Microsoft Teams.")
+    row = connection_status(db, source, db.get(SourceSnapshot, source))
+    if not row["configured"]:
+        raise HTTPException(409, "Set up the connection before syncing.")
+    if source == "microsoft365":
+        sync_microsoft365(db)
+    else:
+        status = refresh_software(business_date(), only=source).get(source)
+        if status in {"running", "awaiting_sync"}:
+            raise HTTPException(409, "Another refresh is running. Try again in a moment.")
+    db.expire_all()
+    return connection_status(db, source, db.get(SourceSnapshot, source))
+
+
+@router.post("/integrations/connections/teams/test", dependencies=[Depends(require_integrations)])
+def test_teams_connection(db: Session = Depends(get_db)):
+    settings, record = configuration("teams", db)
+    revision = record.get("updated_at")
+    if not revision or not settings.get("finance_recipient"):
+        raise HTTPException(409, "Save the workflow URL and Finance recipient first.")
+    result = deliver_renewals(business_date(), destination_override=settings["finance_recipient"],
+                              workflow_override=settings["workflow_url"])
+    if result["status"] != "already_running":
+        record_teams_test(revision, result["status"])
+    db.expire_all()
+    return {"status": result["status"], "connection": connection_status(db, "teams")}
+
+
+class TeamsDelivery(BaseModel):
+    enabled: bool
+
+
+@router.put("/integrations/connections/teams/delivery", dependencies=[Depends(require_integrations)])
+def update_teams_delivery(payload: TeamsDelivery, db: Session = Depends(get_db)):
+    try:
+        enable_teams(payload.enabled)
+    except IntegrationSettingsError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return connection_status(db, "teams")
 
 
 @router.post("/integrations/sync", status_code=202, dependencies=[Depends(require_integrations)])
@@ -57,7 +177,17 @@ def request_sync():
 
 @router.get("/integrations/licenses", dependencies=[Depends(require_workspace)])
 def license_snapshots(db: Session = Depends(get_db)):
-    return [_snapshot(db.get(SourceSnapshot, key), key, SOURCES[key]) for key in ("microsoft365", "azure-devops")]
+    microsoft = connection_status(db, "microsoft365", db.get(SourceSnapshot, "microsoft365"))
+    if microsoft["succeeded_at"] and not microsoft["evidence"].get("seats"):
+        records = db.scalars(select(Subscription).where(Subscription.source == "m365", Subscription.license_key.is_not(None))
+                             .order_by(Subscription.name))
+        microsoft["evidence"]["seats"] = [_synced_seat(record) for record in records]
+    return [microsoft, connection_status(db, "azure-devops", db.get(SourceSnapshot, "azure-devops"))]
+
+
+def _synced_seat(record: Subscription) -> dict:
+    return {"key": record.license_key, "name": record.name, "enabled": record.seats, "assigned": record.seats_assigned or 0,
+            "active": None, "activity_through": None}
 
 
 @router.get("/subscriptions/{record_id}/evidence")
@@ -67,8 +197,10 @@ def contract_evidence(record_id: int, db: Session = Depends(get_db), user: Princ
         return {"license": None, "invoices": []}
     source = record.license_key.split(":", 1)[0]
     snapshot = db.get(SourceSnapshot, source) if source in {"microsoft365", "azure-devops"} else None
-    evidence = _snapshot(snapshot, source, SOURCES.get(source, source))
+    evidence = connection_status(db, source, snapshot) if source in {"microsoft365", "azure-devops"} else _snapshot(snapshot, source, source)
     license_row = next((row for row in evidence["evidence"].get("seats", []) if row["key"] == record.license_key), None)
+    if not license_row and record.source == "m365" and evidence["succeeded_at"]:
+        license_row = _synced_seat(record)
     rows = db.execute(select(ChargeLine.invoice_id, ChargeLine.usage_date, ChargeLine.currency, ChargeLine.amount)
                       .join(Resource, Resource.id == ChargeLine.resource_id)
                       .where(Resource.external_id == record.license_key, ChargeLine.invoice_id.is_not(None))

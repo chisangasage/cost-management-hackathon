@@ -7,9 +7,10 @@ import { SyncStatus } from '@/components/sync-status'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { FilterBar, Status } from '../../SubscriptionUi'
+import { FilterBar, Status, SubscriptionSearch } from '../../SubscriptionUi'
 import { api, filterRecords, formatDate, jsonRequest, label, money, priceSources, type Filters, type Seat, type Subscription } from '../../subscriptions'
 import { RenewalDecision, SubscriptionHistory } from '../renewals/Renewals'
+import { filterMicrosoft365, microsoft365Facets, microsoftLicenseLabel, type Microsoft365Filters } from './microsoft365Filters'
 
 type View = 'all' | 'attention' | 'archived'
 
@@ -18,43 +19,68 @@ export function Register({ scope, rows: allRows, flagged, setFlagged, canEdit, o
   scope: 'all' | 'manual' | 'm365'; rows: Subscription[]; flagged: boolean; setFlagged: (value: boolean) => void; canEdit: boolean; onEdit: (row: Subscription) => void
 }) {
   const rows = allRows.filter(row => scope === 'all' || row.source === scope)
+  const isMicrosoft365 = scope === 'm365'
   const [query, setQuery] = useState('')
   const [filters, setFilters] = useState<Filters>({})
+  const [licenseFilters, setLicenseFilters] = useState<Microsoft365Filters>({})
   const view: View = flagged ? 'attention' : 'all'
   const [tab, setTab] = useState<View>(view)
   useEffect(() => setTab(view), [view])
   const scoped = rows.filter(row => tab === 'archived' ? row.status === 'archived' : row.status !== 'archived')
-  const matches = filterRecords(scoped, filters, query, tab === 'attention')
+  const eligible = tab === 'attention' ? scoped.filter(row => row.flags.length) : scoped
+  const matches = isMicrosoft365 ? filterMicrosoft365(eligible, licenseFilters, query) : filterRecords(eligible, filters, query)
   const paged = usePaged(matches)
   const counts = { all: rows.filter(row => row.status !== 'archived').length, attention: rows.filter(row => row.status !== 'archived' && row.flags.length).length,
     archived: rows.filter(row => row.status === 'archived').length }
   return <section className="panel">
     <div className="panel-heading items-center">
-      <Tabs value={tab} onValueChange={value => { setTab(value as View); setFlagged(value === 'attention') }}>
+      <Tabs value={tab} onValueChange={value => { setTab(value as View); setFlagged(value === 'attention'); paged.setPage(1) }}>
         <TabsList>
           <TabsTrigger value="all">All <span className="tab-count">{counts.all}</span></TabsTrigger>
           <TabsTrigger value="attention">Needs attention <span className="tab-count">{counts.attention}</span></TabsTrigger>
           {counts.archived > 0 && <TabsTrigger value="archived">Archived <span className="tab-count">{counts.archived}</span></TabsTrigger>}
         </TabsList>
       </Tabs>
-      {scope === 'm365' && <SyncStatus />}
+      {isMicrosoft365 && <SyncStatus />}
     </div>
-    <FilterBar rows={scoped} filters={filters} setFilters={setFilters} query={query} setQuery={setQuery} />
+    {isMicrosoft365 ? <div className="filter-bar">
+      <SubscriptionSearch query={query} prompt="Search plans or SKUs" onChange={value => { setQuery(value); paged.setPage(1) }} />
+      {microsoft365Facets(eligible, licenseFilters).map(({ field, label, all, options }) =>
+        <select key={field} aria-label={label} value={licenseFilters[field] ?? ''} onChange={event => {
+          setLicenseFilters({ ...licenseFilters, [field]: event.target.value }); paged.setPage(1)
+        }}>
+          <option value="">{all}</option>
+          {options.map(option => <option key={option.value} value={option.value}>{option.label} ({option.count})</option>)}
+        </select>)}
+      {(query || Object.values(licenseFilters).some(Boolean)) && <button type="button" className="text-button"
+        onClick={() => { setQuery(''); setLicenseFilters({}); paged.setPage(1) }}>Clear filters</button>}
+    </div> : <FilterBar rows={scoped} filters={filters} setFilters={setFilters} query={query} setQuery={setQuery} />}
     <div className="table-scroll"><table>
-      <thead><tr><th>Subscription</th><th>Owner</th><th>Billing cost<InfoTip>What each bill charges, per its billing cycle.</InfoTip></th><th>Renewal</th><th>Status</th><th>Flags<InfoTip>Things to check: missing details, an overdue review, unused or disabled seats, or a plan Microsoft has suspended.</InfoTip></th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
+      <thead><tr><th>{isMicrosoft365 ? 'License plan' : 'Subscription'}</th><th>Owner</th><th>Billing cost<InfoTip>What each bill charges, per its billing cycle.</InfoTip></th>
+        {isMicrosoft365 && <th>Seats assigned / purchased</th>}<th>Renewal</th><th>{isMicrosoft365 ? 'Microsoft status' : 'Status'}</th>
+        <th>Flags<InfoTip>Things to check: missing details, an overdue review, unused or disabled seats, or a plan Microsoft has suspended.</InfoTip></th><th className="w-10"><span className="sr-only">Actions</span></th></tr></thead>
       <tbody>{paged.pageRows.map(row => <tr key={row.id}>
-        <td><a className="row-link" href={`#subscriptions/${row.id}`}>{row.name}<ArrowUpRight size={14} /></a><small>{row.provider}{row.category ? ` · ${row.category}` : ''}</small></td>
+        <td><a className="row-link" href={`#subscriptions/${row.id}`}>{row.name}<ArrowUpRight size={14} /></a>
+          {isMicrosoft365 ? <small>{row.license_key?.replace(/^microsoft365:/i, '')}</small>
+            : <small>{row.provider}{row.category ? ` · ${row.category}` : ''}</small>}</td>
         <td>{row.owner ?? <span className="muted">Unassigned</span>}<small>{row.department}</small></td>
         <td><strong>{row.pricing_basis === 'usage_based' ? 'Usage-based' : money(row.billing_amount, row.currency)}</strong>{row.billing_amount !== null
-          ? <small>{label(row.billing_cycle)} · {row.price_source === 'list' ? 'List price' : label(row.cost_status)}{row.seats ? ` · ${row.seats_assigned ?? row.seats}/${row.seats} seats` : ''}</small>
+          ? <small>{label(row.billing_cycle)} · {row.price_source === 'list' ? 'List price' : label(row.cost_status)}{!isMicrosoft365 && row.seats ? ` · ${row.seats_assigned ?? row.seats}/${row.seats} seats` : ''}</small>
           : row.pricing_basis !== 'usage_based' && <small className="warning-text">No price</small>}</td>
+        {isMicrosoft365 && <td><strong>{row.seats_assigned ?? '—'} / {row.seats ?? '—'}</strong>
+          {!!row.unassigned_seats && <small>{row.unassigned_seats} unassigned</small>}
+          {row.disabled_holders > 0 && <small>{row.disabled_holders} held by disabled accounts</small>}
+        </td>}
         <td>{formatDate(row.renewal_date)}{row.renewal_status === 'overdue' && <small className="warning-text">Decision overdue</small>}</td>
-        <td><Status value={row.license_state && row.license_state !== 'Enabled' ? row.license_state : row.status ?? 'missing'} /></td>
+        <td><Status value={isMicrosoft365 ? microsoftLicenseLabel(row.license_state ?? 'unknown')
+          : row.license_state && row.license_state !== 'Enabled' ? row.license_state : row.status ?? 'missing'} /></td>
         <td>{row.flags.length ? <a className="flag-link" href={`#subscriptions/${row.id}`}>{row.flags.length} <ArrowUpRight size={12} /></a> : <span className="muted">—</span>}</td>
         <td className="text-right"><RowActions row={row} canEdit={canEdit} onEdit={onEdit} /></td>
       </tr>)}</tbody>
     </table></div>
-    {!matches.length && <p className="empty">{rows.length ? 'Nothing matches.' : 'No subscriptions yet.'}</p>}
+    {!matches.length && <p className="empty">{isMicrosoft365
+      ? rows.length ? 'No Microsoft 365 plans match these filters.' : 'No Microsoft 365 plans have synced yet.'
+      : rows.length ? 'Nothing matches.' : 'No subscriptions yet.'}</p>}
     <DataPagination {...paged} />
   </section>
 }

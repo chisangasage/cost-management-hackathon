@@ -27,10 +27,11 @@ class _Credentials:
     client_secret: str = field(repr=False)
 
 
-def _credentials() -> _Credentials:
-    tenant_id = os.getenv("MSAI_AZURE_TENANT_ID")
-    client_id = os.getenv("MSAI_AZURE_CLIENT_ID")
-    client_secret = os.getenv("MSAI_AZURE_CLIENT_SECRET")
+def _credentials(values: dict[str, str] | None = None) -> _Credentials:
+    if values is None:
+        values = {"tenant_id": os.getenv("MSAI_AZURE_TENANT_ID"), "client_id": os.getenv("MSAI_AZURE_CLIENT_ID"),
+                  "client_secret": os.getenv("MSAI_AZURE_CLIENT_SECRET")}
+    tenant_id, client_id, client_secret = (values.get(key) for key in ("tenant_id", "client_id", "client_secret"))
     if not all((tenant_id, client_id, client_secret)):
         raise AzureIdentityError("Configure MSAI_AZURE_TENANT_ID, MSAI_AZURE_CLIENT_ID and MSAI_AZURE_CLIENT_SECRET in live settings.")
     try:
@@ -98,7 +99,12 @@ def azure_token(subscription_id: str) -> str:
 
 
 def graph_token() -> str:
-    return _token_source(_credentials(), GRAPH).get()
+    from backend.integration_settings import IntegrationSettingsError, configuration
+    try:
+        settings, _ = configuration("microsoft365")
+    except IntegrationSettingsError as exc:
+        raise AzureIdentityError("Microsoft Graph credentials could not be unlocked.") from exc
+    return _token_source(_credentials(settings), GRAPH).get()
 
 
 def service_token(audience: str) -> str:

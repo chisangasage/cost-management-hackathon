@@ -12,6 +12,14 @@ const stepNames: Record<string, [string, string]> = {
   savings: ['Adding up savings', 'Added up savings'],
   seat_holders: ['Looking up seat holders', 'Looked up seat holders'],
   monthly_spend: ['Adding up spend', 'Added up spend'],
+  reported_spend: ['Reading reported charges', 'Read reported charges'],
+  azure_forecast: ['Checking Azure forecasts', 'Checked Azure forecasts'],
+  risk_queue: ['Reading the risk queue', 'Read the risk queue'],
+  cost_forecast: ['Checking forecast evidence', 'Checked forecast evidence'],
+  deployment_data: ['Checking deployment costs', 'Checked deployment costs'],
+  deployment_quote: ['Pricing Azure meters', 'Priced Azure meters'],
+  workspace_evidence: ['Reading workspace evidence', 'Read workspace evidence'],
+  forecast_scenario: ['Calculating scenario costs', 'Calculated scenario costs'],
 }
 /** [while running, when done] */
 export const steps = (tool: string): [string, string] => stepNames[tool] ?? ['Looking it up', 'Looked it up']

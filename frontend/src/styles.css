@@ -430,3 +430,20 @@ th .info-tip { vertical-align: -3px; }
 .chart-filter { display: flex; align-items: center; gap: 8px; margin: 0 0 8px 11px; color: var(--muted); }
 
 .account-menu { background: transparent; border: 1px solid var(--line); color: var(--text); padding: 6px 9px; font-weight: 600; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.integration-heading, .integration-row { flex-wrap: wrap; }
+.integration-actions { flex-wrap: wrap; justify-content: flex-end; }
+.integration-dialog { max-height: calc(100dvh - 2rem); overflow-y: auto; }
+.integration-form { display: grid; gap: 14px; }
+.integration-form label { display: grid; gap: 5px; color: var(--muted); }
+.integration-form input, .integration-form select { width: 100%; min-height: 36px; }
+.integration-help { display: grid; gap: 6px; padding: 10px 12px; background: var(--subtle); color: var(--muted); }
+.integration-help .text-button { justify-self: start; }
+.azure-cost-heading, .azure-cost-tools, .azure-cost-actions { flex-wrap: wrap; align-items: center; }
+.azure-cost-dates { padding: 0; }
+.azure-cost-filters select { max-width: 100%; }
+.azure-cost-trend { border-top: 1px solid var(--line); }
+.azure-cost-trend .spend-trend { padding: 12px 0 0; }
+.azure-cost-count { padding: 6px 19px 10px; }
+.azure-spend-dialog { max-height: calc(100dvh - 2rem); overflow: auto; }
+.azure-spend-dialog .spend-trend, .azure-spend-dialog .workbench-details, .azure-cost-details { padding: 0; }
+.azure-resource-id { display: block; margin-top: 8px; overflow-wrap: anywhere; }

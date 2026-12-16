@@ -201,7 +201,7 @@ export default function App({ account, onLogout, authMessage }: { account: Accou
           {section === 'renewals' && <div className="stack"><Tabs route={route} tabs={[{ path: 'renewals', name: 'Renewal inbox' }, { path: 'renewals/delivery', name: 'Teams delivery' }]} />
             {page === 'delivery' ? <DeliveryHistory canRetry={admin} /> : <Renewals rows={workspace.rows} events={workspace.inbox} canEdit={workspace.meta.can_edit} refresh={refresh} onEdit={edit} />}</div>}
           {section === 'cloud' && <div className="stack">
-            {all && <Tabs route={route} tabs={[
+            {all && <Tabs route={page === 'budgets' || page === 'estimate' ? 'cloud' : route} tabs={[
               { path: 'cloud', name: 'Cloud spend' },
               { path: 'cloud/subscriptions', name: 'Subscriptions' },
               { path: 'cloud/microsoft-365', name: 'Microsoft 365' },
@@ -211,7 +211,7 @@ export default function App({ account, onLogout, authMessage }: { account: Accou
               : page === 'subscriptions' || page === 'microsoft-365' ? <Register key={page}
                 scope={page === 'subscriptions' ? 'manual' : 'm365'} rows={workspace.rows} flagged={flagged}
                 setFlagged={setFlagged} canEdit={canEdit} onEdit={edit} />
-              : <CloudView meta={workspace.meta} />}
+              : <CloudView meta={workspace.meta} view={page} />}
           </div>}
           {section === 'predictive-analytics' && <div className="stack">
             {all && <Tabs route={page === 'azure' ? 'predictive-analytics/azure' : forecastTabs.some(tab => tab.path === route) ? route : section} tabs={forecastTabs} />}
