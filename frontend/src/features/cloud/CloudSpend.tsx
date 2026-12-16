@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import { CalendarClock, Gauge, Wallet } from 'lucide-react'
 import { Status } from '../../SubscriptionUi'
 import { api, formatDate, money, type Meta } from '../../subscriptions'
 import { DeploymentEstimate } from './DeploymentEstimate'
@@ -8,8 +7,8 @@ type CloudSummary = {
   data_available: boolean; as_of: string; month_to_date: number; latest_import_date: string | null
   by_provider: { provider: string; amount: number }[];
 }
-type Forecast = { estimate: number; model: string; data_stale: boolean; backtest_wape: number | null; backtest_samples: number; actual_to_date: number; forecast_variable_remaining: number; known_future_fixed: number }
-type Budget = { resource_group: string; budget: number; actual_month_to_date: number; projected_month_end: number | null; budget_source: string; status: string }
+type Forecast = { estimate: number; model: string; feed_date: string | null; data_stale: boolean; backtest_wape: number | null; backtest_samples: number; actual_to_date: number; forecast_variable_remaining: number; known_future_fixed: number }
+type Budget = { resource_group: string; subscription_id: string; subscription: string; budget: number | null; actual_month_to_date: number; projected_month_end: number | null; budget_source: string; status: string }
 type BudgetWarning = {
   id: string; subscription_id: string; subscription_name: string; resource_group: string; currency: string; budget: number;
   budget_name: string; budget_synced_on: string; model: string; holdout_wape_pct: number; cost_data_through: string | null;
@@ -20,7 +19,7 @@ type BudgetWarningReport = { status: string; as_of: string | null; approved_budg
 type Recommendation = { id: string; resource: string; evidence: string; action: string }
 type CloudData = {
   spend: CloudSummary; forecast: Forecast; groups: Budget[]; recommendations: Recommendation[];
-  warnings: BudgetWarningReport | null; monitoredSubscription?: string;
+  warnings: BudgetWarningReport | null;
 }
 
 const riskLabels: Record<string, string> = {
@@ -67,94 +66,65 @@ function BudgetWarnings({ report }: { report: BudgetWarningReport | null }) {
 export function CloudView({ meta }: { meta: Meta }) {
   const [data, setData] = useState<CloudData | null>(null)
   const [error, setError] = useState('')
+  const [currency, setCurrency] = useState(meta.currencies.includes('USD') ? 'USD' : meta.currencies[0] ?? 'USD')
   useEffect(() => {
     let active = true
+    setData(null)
+    setError('')
     Promise.all([
-      api<CloudSummary>('/costs/summary'),
-      api<Forecast>('/forecasts?provider=Azure'),
-      api<{ groups: Budget[]; subscription_budget: { subscription_id: string } | null }>('/budgets/resource-groups'),
-      api<Recommendation[]>('/recommendations'),
-      meta.data_mode === 'live' ? api<BudgetWarningReport>('/intelligence/budget-warnings').catch(() => null) : Promise.resolve(null),
-    ]).then(([spend, forecast, { groups, subscription_budget }, recommendations, warnings]) => {
-      if (active) setData({ spend, forecast, groups, recommendations, warnings, monitoredSubscription: subscription_budget?.subscription_id })
+      api<CloudSummary>(`/costs/summary?currency=${currency}`),
+      api<Forecast>(`/forecasts?provider=Azure&currency=${currency}`),
+      api<{ groups: Budget[] }>(`/budgets/resource-groups?currency=${currency}`),
+      api<Recommendation[]>(`/recommendations?currency=${currency}`),
+      api<BudgetWarningReport>('/intelligence/budget-warnings').catch(() => null),
+    ]).then(([spend, forecast, { groups }, recommendations, warnings]) => {
+      if (active) setData({ spend, forecast, groups, recommendations, warnings })
     }).catch(err => { if (active) setError(err.message) })
     return () => { active = false }
-  }, [meta.data_mode])
+  }, [currency])
+  const filters = <div className="panel cost-controls spend-options"><label>Billing currency<select value={currency}
+    onChange={event => setCurrency(event.target.value)}>{[...new Set([currency, ...meta.currencies])].map(value => <option key={value}>{value}</option>)}</select></label>
+    <a className="text-button" href="#predictive-analytics/azure">Review Azure forecasts</a></div>
   const budgetOptions = data?.warnings?.status === 'current'
     ? data.warnings.rows.filter(row => row.projected_spend !== null && row.currency === 'USD')
       .map(row => ({ id: row.id, label: `${row.resource_group} · ${row.subscription_name}` }))
     : []
-  const deploymentEstimate = <DeploymentEstimate demo={meta.data_mode === 'demo'} budgets={budgetOptions} />
-  if (error) return <div className="stack"><p className="notice error" role="alert">{error}</p>{deploymentEstimate}</div>
-  if (!data) return <p className="empty" role="status">Loading cloud spend…</p>
-  const { spend, forecast, groups, recommendations, warnings, monitoredSubscription } = data
-  if (!spend.data_available) return <div className="stack">{deploymentEstimate}<p className="empty">Import authorized usage costs to populate the cloud forecast.</p></div>
+  const deploymentEstimate = <DeploymentEstimate budgets={budgetOptions} />
+  if (error) return <div className="stack">{filters}<p className="notice error" role="alert">{error}</p>{deploymentEstimate}</div>
+  if (!data) return <>{filters}<p className="empty" role="status">Loading cloud spend…</p></>
+  const { spend, forecast, groups, recommendations, warnings } = data
+  if (!spend.data_available) return <div className="stack">{filters}{deploymentEstimate}<p className="empty">No reported charges are available in {currency}.</p></div>
   const azure = spend.by_provider.find(row => row.provider === 'Azure')
   const assessed = new Set(warnings?.status === 'current'
-    ? warnings.rows.filter(row => row.projected_spend !== null && row.subscription_id === monitoredSubscription).map(row => row.resource_group)
+    ? warnings.rows.filter(row => row.projected_spend !== null && row.currency === currency).map(row => `${row.subscription_id}:${row.resource_group}`)
     : [])
-  const budgetRisks = groups.filter(row => ['over_budget', 'projected_overrun'].includes(row.status) && !assessed.has(row.resource_group))
+  const budgetRisks = groups.filter(row => ['over_budget', 'projected_overrun'].includes(row.status) && !assessed.has(`${row.subscription_id}:${row.resource_group}`))
   return <div className="stack">
-    {meta.data_mode === 'live' && <BudgetWarnings report={warnings} />}
+    {filters}
     {deploymentEstimate}
     <section className="panel detail-panel">
-      <div className="panel-heading"><div><h2>Azure cost forecast</h2><p>{meta.data_mode === 'live' ? 'MCPP Subscription' : 'Sample Azure account'} · Cost data through {formatDate(spend.latest_import_date)}</p></div>
+      <div className="panel-heading"><div><h2>Azure cost forecast</h2><p>The Zig tenant · Cost data through {formatDate(forecast.feed_date)}</p></div>
         <Status value={forecast.data_stale ? 'stale feed' : 'current feed'} /></div>
       <div className="cost-totals">
-        <div><span>Azure month to date</span><strong>{money(azure?.amount ?? null, 'USD')}</strong></div>
-        <div><span>Projected month end</span><strong>{money(azure ? forecast.estimate : null, 'USD')}</strong></div>
+        <div><span>Azure month to date</span><strong>{money(azure?.amount ?? null, currency)}</strong></div>
+        <div><span>Projected month end</span><strong>{money(azure ? forecast.estimate : null, currency)}</strong></div>
         <div><span>Daily backtest error</span><strong>{forecast.backtest_wape === null ? '—' : `${forecast.backtest_wape}%`}</strong></div>
       </div>
       <p className="method-note">{forecast.model} · {forecast.backtest_samples} daily backtest samples.
-        {azure && <> Projection includes {money(forecast.actual_to_date, 'USD')} reported spend, {money(forecast.forecast_variable_remaining, 'USD')} forecast usage and {money(forecast.known_future_fixed, 'USD')} known commitments.</>}
+        {azure && <> Projection includes {money(forecast.actual_to_date, currency)} reported spend, {money(forecast.forecast_variable_remaining, currency)} forecast usage and {money(forecast.known_future_fixed, currency)} known commitments.</>}
       </p>
     </section>
     {budgetRisks.length > 0 && <section className="panel"><div className="panel-heading"><div><h2>Other Azure budget estimates</h2><p>Review these resource groups using the existing workspace estimates.</p></div></div>
       <div className="table-scroll"><table><thead><tr><th>Group</th><th>Budget</th><th>Month to date</th><th>Projected</th></tr></thead>
-        <tbody>{budgetRisks.map(row => <tr key={row.resource_group}><td><strong>{row.resource_group}</strong></td>
-          <td>{money(row.budget, 'USD')}<small>{row.budget_source === 'Azure' ? 'Azure budget' : 'Workspace fallback'}</small></td>
-          <td>{money(row.actual_month_to_date, 'USD')}</td><td>{money(row.projected_month_end, 'USD')}</td></tr>)}</tbody>
+        <tbody>{budgetRisks.map(row => <tr key={`${row.subscription_id}:${row.resource_group}`}><td><strong>{row.resource_group}</strong><small>{row.subscription}</small></td>
+          <td>{money(row.budget, currency)}<small>{row.budget_source === 'Azure' ? 'Azure budget' : 'Workspace fallback'}</small></td>
+          <td>{money(row.actual_month_to_date, currency)}</td><td>{money(row.projected_month_end, currency)}</td></tr>)}</tbody>
       </table></div>
     </section>}
+    <BudgetWarnings report={warnings} />
     <section className="panel"><div className="panel-heading"><div><h2>Utilization reviews</h2><p>Resource observations that need an owner’s review.</p></div></div>
       {recommendations.map(item => <div className="history-row" key={item.id}><div><strong>{item.resource}</strong><small>{item.evidence}</small></div><span>{item.action}</span></div>)}
       {!recommendations.length && <p className="empty">No utilization review items right now.</p>}
-    </section>
-  </div>
-}
-
-export function Roadmap() {
-  const predictions = [
-    { title: 'Budget overruns', description: 'Estimate when cloud or software spend could cross a budget and show which costs are driving it.', icon: Wallet },
-    { title: 'Credit and quota runway', description: 'Estimate when API credits or usage quotas could run out based on recent consumption.', icon: Gauge },
-    { title: 'Renewal decisions', description: 'Compare seat usage and recurring costs before renewal so owners can review what to keep or change.', icon: CalendarClock },
-  ]
-  const entries = [
-    ['Microsoft 365 and Azure DevOps sync', 'Import seat counts, assignments and billing evidence for licensed plans.'],
-    ['OpenAI and Claude usage feeds', 'Connect organization billing and usage to compare consumption with commitments.'],
-    ['Teams renewal delivery', 'Route reminders to owners with delivery history and escalation.'],
-    ['ZigOS sign-in and permissions', 'Apply Finance, Admin and Owner permissions through the shared ZigOS identity platform.'],
-    ['Credit runway and cost allocation', 'Connect verified credit balances and allocation tags for forecasts by team and client.'],
-  ]
-  return <div className="stack">
-    <section className="panel predictive-roadmap" aria-labelledby="predictive-ai-title">
-      <div className="panel-heading">
-        <div>
-          <h2 id="predictive-ai-title">Predictive AI</h2>
-          <p>Give teams time to act by forecasting cost and usage risks and surfacing early warnings.</p>
-        </div>
-        <span className="chip warning">Coming soon</span>
-      </div>
-      <ul className="prediction-grid">
-        {predictions.map(({ title, description, icon: Icon }) => <li key={title}>
-          <span className="panel-icon"><Icon size={17} aria-hidden="true" /></span>
-          <div><h3>{title}</h3><p>{description}</p></div>
-        </li>)}
-      </ul>
-      <p className="prediction-note">Planned alerts will show the evidence behind each forecast and suggest a next step for the owner to review.</p>
-    </section>
-    <section className="panel roadmap" aria-label="Other planned improvements">
-      {entries.map(([name, description]) => <div className="history-row" key={name}><div><strong>{name}</strong><small>{description}</small></div><span className="chip">Coming soon</span></div>)}
     </section>
   </div>
 }

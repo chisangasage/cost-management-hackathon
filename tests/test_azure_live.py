@@ -23,7 +23,7 @@ def test_azure_cost_query_and_inventory_are_account_scoped():
     def handle(request: httpx.Request):
         requests.append(request)
         if "ResourceGraph" in str(request.url):
-            return httpx.Response(200, json={"data": [{"id": RESOURCE.upper(), "name": "vm-1", "type": "microsoft.compute/virtualmachines", "tags": {"Owner": "Platform", "Department": "Engineering"}}], "count": 1})
+            return httpx.Response(200, json={"data": [{"id": RESOURCE.upper(), "name": "vm-1", "type": "microsoft.compute/virtualmachines", "location": "WestEurope", "tags": {"Owner": "Platform", "Department": "Engineering"}}], "count": 1})
         return httpx.Response(200, json={"properties": {"columns": [{"name": "PreTaxCost"}, {"name": "ResourceId"}, {"name": "UsageDate"}, {"name": "Currency"}], "rows": [[12.5, RESOURCE.upper(), 20261201, "USD"]], "nextLink": None}})
 
     connector = AzureCostConnector(SUBSCRIPTION, client=httpx.Client(transport=httpx.MockTransport(handle)), token_getter=lambda _: "test-token")
@@ -48,6 +48,7 @@ def test_azure_cost_query_and_inventory_are_account_scoped():
         account = db.scalar(select(Subscription).where(Subscription.external_account_id == SUBSCRIPTION))
         charge = db.scalar(select(ChargeLine))
         assert resource.owner == "Platform"
+        assert resource.location == "westeurope"
         assert account.name == "MCPP Subscription"
         assert charge.subscription_id == account.id
 

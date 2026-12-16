@@ -1,14 +1,29 @@
 """Adapter for the pinned, pretrained Chronos-2 model running on a local CPU."""
 
+import os
 from datetime import timedelta
 from importlib.metadata import version
 from math import isfinite
+from pathlib import Path
+from shutil import copyfile
 
 from forecasting.backtest import FORECAST_DAYS, ForecastInput, Quantiles
 from forecasting.data import day_range
 
 MODEL_ID = "amazon/chronos-2"
 MODEL_REVISION = "29ec3766d36d6f73f0696f85560a422f50e8498c"
+
+
+def preload_model(snapshot: Path) -> None:
+    """Prepare and verify the pinned model during a container build."""
+    files = ("config.json", "model.safetensors")
+    local = all((snapshot / name).is_file() for name in files)
+    if local:
+        cache = Path(os.environ["HF_HOME"]) / "hub" / f"models--{MODEL_ID.replace('/', '--')}" / "snapshots" / MODEL_REVISION
+        cache.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            copyfile(snapshot / name, cache / name)
+    ChronosCPU(1, offline=local)
 
 
 class ChronosCPU:

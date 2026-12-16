@@ -1,6 +1,7 @@
 from datetime import date
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -37,6 +38,8 @@ class SubscriptionInput(BaseModel):
     provider: str = Field(min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=160)
     owner: str | None = Field(default=None, max_length=160)
+    owner_subject: UUID | None = None
+    license_key: str | None = Field(default=None, max_length=240)
     department: str | None = Field(default=None, max_length=100)
     category: str | None = Field(default=None, max_length=80)
     status: Literal["active", "inactive", "cancelled", "archived"] | None = None
@@ -44,7 +47,7 @@ class SubscriptionInput(BaseModel):
     recurring_amount: Decimal | None = Field(default=None, ge=0, max_digits=14, decimal_places=4)
     currency: str = Field(default="USD", pattern=r"^[A-Za-z]{3}$")
     billing_cycle: Literal["monthly", "annual"] = "monthly"
-    pricing_basis: Literal["flat", "per_seat"] = "flat"
+    pricing_basis: Literal["flat", "per_seat", "usage_based"] = "flat"
     seats: int | None = Field(default=None, ge=1, le=1000000)
     cost_status: Literal["confirmed", "estimated"] = "estimated"
     reminder_days: int = Field(default=30, ge=1, le=365)
@@ -53,8 +56,10 @@ class SubscriptionInput(BaseModel):
     def validate_pricing(self):
         if self.pricing_basis == "per_seat" and self.seats is None:
             raise ValueError("Seat count is required for per-seat pricing")
-        if self.pricing_basis == "flat":
+        if self.pricing_basis != "per_seat":
             self.seats = None
+        if self.pricing_basis == "usage_based" and self.recurring_amount is not None:
+            raise ValueError("Usage-based subscriptions are priced from recorded charges")
         return self
 
 
@@ -64,7 +69,7 @@ class RenewalDecisionInput(BaseModel):
 
 
 class BudgetInput(BaseModel):
-    name: str = "All providers"
-    monthly_limit: Decimal = Field(gt=0)
-    currency: str = Field(min_length=3, max_length=3)
+    name: str = Field(default="All providers", min_length=1, max_length=100)
+    monthly_limit: Decimal = Field(gt=0, max_digits=16, decimal_places=4)
+    currency: str = Field(pattern=r"^[A-Za-z]{3}$")
 

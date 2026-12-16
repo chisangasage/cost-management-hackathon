@@ -16,3 +16,4 @@ data/*.csv
 logs/
 
 .env.live
+deploy/staging.settings.json

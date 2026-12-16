@@ -10,22 +10,25 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.logic import _forecast_variable, daily_amounts, forecast, money, month_bounds
-from backend.models import Budget, ChargeLine, CreditPool, IngestionRun, Provider, Resource, ScopedBudget, Subscription, UsageDaily
+from backend.models import Budget, ChargeLine, CreditPool, IngestionRun, Provider, Resource, ScopedBudget, SourceSnapshot, Subscription, UsageDaily
 from backend.subscription_records import billing_amount
 
 
-def allocation(db: Session, as_of: date, currency: str, dimension: str) -> dict:
+def allocation(db: Session, as_of: date, currency: str, dimension: str, *, departments: tuple[str, ...] | None = None) -> dict:
     if dimension not in {"client", "project", "department", "owner"}:
         raise ValueError("dimension must be client, project, department or owner")
     start, _ = month_bounds(as_of)
     attribute = getattr(Resource, dimension)
-    rows = db.execute(
+    query = (
         select(attribute, func.sum(ChargeLine.amount), func.count(ChargeLine.id))
         .select_from(ChargeLine)
         .outerjoin(Resource, Resource.id == ChargeLine.resource_id)
         .where(ChargeLine.currency == currency, ChargeLine.usage_date >= start, ChargeLine.usage_date <= as_of)
         .group_by(attribute)
-    ).all()
+    )
+    if departments is not None:
+        query = query.where(Resource.department.in_(departments))
+    rows = db.execute(query).all()
     total_abs = sum((abs(amount) for _, amount, _ in rows), Decimal(0))
     assigned_abs = sum((abs(amount) for label, amount, _ in rows if label), Decimal(0))
     return {
@@ -92,11 +95,15 @@ def credit_runway(db: Session, as_of: date) -> list[dict]:
     rows = db.execute(select(CreditPool, Provider.name).join(Provider, Provider.id == CreditPool.provider_id)).all()
     result = []
     for pool, provider in rows:
-        base = {"name": pool.name, "provider": provider, "remaining": money(pool.remaining), "unit": pool.unit,
+        base = {"id": pool.id, "name": pool.name, "provider": provider, "remaining": money(pool.remaining), "unit": pool.unit,
                 "balance_as_of": pool.balance_as_of.isoformat(), "source": pool.source}
         if pool.balance_as_of > as_of or (as_of - pool.balance_as_of).days > 2:
             base.update({"status": "balance_stale", "daily_consumption": None, "exhaustion_date": None})
             result.append(base)
+            continue
+        if pool.remaining == 0:
+            result.append({**base, "status": "within_7_days", "daily_consumption": None, "days_remaining": 0,
+                           "exhaustion_date": pool.balance_as_of.isoformat()})
             continue
         start = as_of - timedelta(days=28)
         if pool.usage_metric:
@@ -111,6 +118,8 @@ def credit_runway(db: Session, as_of: date) -> list[dict]:
                 Provider.name == provider, ChargeLine.currency == pool.unit.upper(), ChargeLine.charge_type == "usage",
                 ChargeLine.usage_date >= start, ChargeLine.usage_date < as_of,
             )
+            if pool.resource_external_id:
+                query = query.join(Resource, Resource.id == ChargeLine.resource_id).where(Resource.external_id == pool.resource_external_id)
         else:
             base.update({"status": "matching_usage_required", "daily_consumption": None, "exhaustion_date": None})
             result.append(base)
@@ -120,14 +129,15 @@ def credit_runway(db: Session, as_of: date) -> list[dict]:
             base.update({"status": "matching_usage_required", "daily_consumption": None, "exhaustion_date": None})
         else:
             days = max(1, min(28, (as_of - min(day for day, _ in history)).days))
-            if days < 7:
+            if days < 7 or len(history) < 7 or (as_of - max(day for day, _ in history)).days > 3:
                 base.update({"status": "insufficient_history", "daily_consumption": None, "exhaustion_date": None})
             else:
                 rate = sum((amount for _, amount in history), Decimal(0)) / days
                 if rate <= 0:
                     base.update({"status": "no_positive_consumption", "daily_consumption": money(rate), "exhaustion_date": None})
                 else:
-                    days_left = ceil(pool.remaining / rate) if pool.remaining > 0 else 0
+                    elapsed = (as_of - pool.balance_as_of).days
+                    days_left = max(0, ceil(pool.remaining / rate) - elapsed) if pool.remaining > 0 else 0
                     base.update({"status": "within_7_days" if days_left <= 7 else "projected", "daily_consumption": money(rate),
                                  "days_remaining": days_left, "exhaustion_date": (as_of + timedelta(days=days_left)).isoformat()})
         result.append(base)
@@ -155,15 +165,26 @@ def readiness(db: Session) -> dict:
 
 
 def resource_group_budgets(db: Session, as_of: date, currency: str = "USD") -> dict:
-    """Compare each MCPP resource group with its Azure budget or explicit $500 fallback."""
-    subscription_id = os.getenv("ZIG_AZURE_SUBSCRIPTION_ID", "").lower()
-    if currency != "USD":
-        return {"as_of": as_of.isoformat(), "currency": currency, "groups": [], "subscription_budget": None, "note": "The $500 fallback applies to USD only"}
-    if not subscription_id:
-        return {"as_of": as_of.isoformat(), "currency": currency, "groups": [], "subscription_budget": None}
-    account = db.scalar(select(Subscription).where(Subscription.external_account_id == subscription_id))
-    if account is None:
-        return {"as_of": as_of.isoformat(), "currency": currency, "groups": [], "subscription_budget": None}
+    """Evaluate each resource group against the budget for its Azure subscription."""
+    accounts = db.scalars(select(Subscription).join(Provider).where(Provider.name == "Azure",
+        Subscription.external_account_id.is_not(None)).order_by(Subscription.name, Subscription.id)).all()
+    groups, budgets = [], []
+    for account in accounts:
+        scoped_groups, overall = _account_budgets(db, as_of, currency, account)
+        groups.extend(scoped_groups)
+        if overall:
+            budgets.append(overall)
+    configured = os.getenv("ZIG_AZURE_SUBSCRIPTION_ID", "").lower()
+    primary = next((row for row in budgets if row["subscription_id"] == configured), budgets[0] if len(budgets) == 1 else None)
+    return {"as_of": as_of.isoformat(), "currency": currency, "groups": groups, "subscription_budget": primary,
+            "subscription_budgets": budgets}
+
+
+def _account_budgets(db: Session, as_of: date, currency: str, account: Subscription):
+    subscription_id = account.external_account_id
+    snapshot = db.get(SourceSnapshot, f"azure:{subscription_id}")
+    fallback = currency == "USD" and (snapshot.evidence.get("budgets") == "current" if snapshot else
+                                      os.getenv("ZIG_EXTERNAL_WORKER") != "1")
     scope_prefix = f"/subscriptions/{subscription_id}/"
     pattern = re.compile(r"/resourcegroups/([^/]+)", re.IGNORECASE)
     groups = set()
@@ -203,8 +224,8 @@ def resource_group_budgets(db: Session, as_of: date, currency: str = "USD") -> d
         actual = sum((amount for day, amount in historical.items() if month_start <= day <= as_of), Decimal(0))
         budgets = rg_budgets.get(group, [])
         selected = min(budgets, key=lambda budget: budget.monthly_limit) if budgets else None
-        limit = selected.monthly_limit if selected else Decimal(500)
-        source = "Azure" if selected else "fallback"
+        limit = selected.monthly_limit if selected else Decimal(500) if fallback else None
+        source = "Azure" if selected else "fallback" if fallback else None
         complete_days = [day for day in historical if day < as_of]
         enough = len(complete_days) >= 7 and (as_of - min(complete_days)).days >= 14 if complete_days else False
         projected_total = crossing_date = None
@@ -213,23 +234,27 @@ def resource_group_budgets(db: Session, as_of: date, currency: str = "USD") -> d
             running = actual
             for day, predicted in zip(future, predictions):
                 running += predicted
-                if crossing_date is None and running >= limit:
+                if limit is not None and crossing_date is None and running >= limit:
                     crossing_date = day.isoformat()
             projected_total = running
-        status = "over_budget" if actual >= limit else "projected_overrun" if projected_total is not None and projected_total >= limit else "within_budget" if projected_total is not None else "forecast_unavailable"
-        output.append({"resource_group": group, "budget": money(limit), "budget_source": source, "budget_name": selected.name if selected else None,
+        status = ("budget_unavailable" if limit is None else "over_budget" if actual >= limit else
+                  "forecast_unavailable" if projected_total is None else "projected_overrun" if projected_total >= limit else "within_budget")
+        output.append({"resource_group": group, "subscription_id": subscription_id, "subscription": account.name,
+                       "budget": money(limit) if limit is not None else None, "budget_source": source, "budget_name": selected.name if selected else None,
                        "actual_month_to_date": money(actual), "projected_month_end": money(projected_total) if projected_total is not None else None,
-                       "projected_overrun": money(max(Decimal(0), projected_total - limit)) if projected_total is not None else None,
+                       "projected_overrun": money(max(Decimal(0), projected_total - limit)) if projected_total is not None and limit is not None else None,
                        "crossing_date": crossing_date, "status": status, "currency": currency})
     overall = None
     if subscription_budgets:
         selected = min(subscription_budgets, key=lambda budget: budget.monthly_limit)
-        actual = sum(daily_amounts(db, currency, month_start, as_of, provider="Azure").values(), Decimal(0))
-        prediction = forecast(db, as_of, currency, provider="Azure")
+        history = daily_amounts(db, currency, as_of - timedelta(days=56), as_of, subscription_id=account.id)
+        actual = sum((amount for day, amount in history.items() if day >= month_start), Decimal(0))
+        projected, _ = _forecast_variable(history, as_of, future)
+        estimate = actual + sum(projected, Decimal(0))
         overall = {"name": selected.name, "budget": money(selected.monthly_limit), "actual_month_to_date": money(actual),
-                   "projected_month_end": prediction["estimate"], "projected_overrun": money(max(Decimal(0), Decimal(str(prediction["estimate"])) - selected.monthly_limit)),
-                   "currency": currency, "source": "Azure", "subscription_id": subscription_id}
-    return {"as_of": as_of.isoformat(), "currency": currency, "subscription_budget": overall, "groups": output}
+                   "projected_month_end": money(estimate), "projected_overrun": money(max(Decimal(0), estimate - selected.monthly_limit)),
+                   "currency": currency, "source": "Azure", "subscription_id": subscription_id, "subscription": account.name}
+    return output, overall
 
 
 def resource_usage_forecast(db: Session, as_of: date, resource_external_id: str, metric: str, unit: str) -> dict:

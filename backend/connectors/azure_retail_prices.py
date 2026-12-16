@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -97,6 +98,47 @@ def _find_meters(region: str, term: str, today: date, refresh_window: int) -> tu
 
 def find_meters(region: str, term: str, today: date) -> tuple[tuple[RetailMeter, ...], bool]:
     return _find_meters(region, term.strip(), today, int(time.monotonic()) // 1200)
+
+
+@lru_cache(maxsize=128)
+def _app_service_rates(region: str, sku: str, today: date, refresh_window: int) -> dict[str, RetailMeter]:
+    # The catalog uses different ARM SKU aliases for Windows and Linux.
+    matched = re.fullmatch(r"(p\d+m?)v(3)", sku.casefold())
+    if not matched or not re.fullmatch(r"[a-z0-9]{1,40}", region):
+        return {}
+    display_sku = f"{matched[1].upper()} v{matched[2]}"
+    params = {"$filter": f"serviceName eq 'Azure App Service' and armRegionName eq '{region}' "
+                          f"and contains(meterName, '{display_sku}') and priceType eq 'Consumption'"}
+    by_platform: dict[str, list[RetailMeter]] = {"Windows": [], "Linux": []}
+    with httpx.Client(timeout=10) as client:
+        url = RETAIL_ENDPOINT
+        while url:
+            response = client.get(url, params=params)
+            response.raise_for_status()
+            payload = response.json()
+            for item in payload["Items"]:
+                arm_sku = str(item.get("armSkuName", "")).casefold().split("_")
+                platform = next((name for name in by_platform if name.casefold() in arm_sku), None)
+                if (platform is None or not item.get("isPrimaryMeterRegion") or item.get("tierMinimumUnits") != 0
+                        or item.get("unitOfMeasure") != "1 Hour" or item.get("skuName", "").casefold().replace(" ", "") != sku.casefold()):
+                    continue
+                meter = _retail_meter(item, region, today)
+                if meter:
+                    by_platform[platform].append(meter)
+            continuation = payload.get("NextPageLink")
+            url = _next_page(continuation) if continuation else ""
+            params = None
+    rates = {}
+    for platform, meters in by_platform.items():
+        newest = max((meter.effective_on for meter in meters), default=None)
+        current = [meter for meter in meters if meter.effective_on == newest]
+        if len({meter.rate for meter in current}) == 1:
+            rates[platform] = current[0]
+    return rates
+
+
+def app_service_rates(region: str, sku: str, today: date) -> dict[str, RetailMeter]:
+    return _app_service_rates(region, sku, today, int(time.monotonic()) // 1200)
 
 
 @dataclass(frozen=True)

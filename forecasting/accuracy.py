@@ -15,7 +15,7 @@ from forecasting.azure_billing import BACKFILL_REPORT_PATH, ROOT, billing_store
 from forecasting.backtest import BASELINE_METHODS, ForecastResult, baseline, metrics, score_forecasts, select_folds
 from forecasting.budget_replay import replay_budgets
 from forecasting.chronos import ChronosCPU
-from forecasting.data import Dataset, Scope, day_range, load_dataset, write_json
+from forecasting.data import Dataset, Scope, load_dataset, write_json
 
 BASELINE = BASELINE_METHODS[0]
 CHRONOS = "Chronos-2"
@@ -24,8 +24,8 @@ MIN_HISTORY = 90
 MAX_CONTEXT = 120
 
 
-def report_path(mode: str) -> Path:
-    return ROOT / f"forecast_accuracy_{mode}.json"
+def report_path() -> Path:
+    return ROOT / "forecast_accuracy_live.json"
 
 
 def evaluation_dataset(dataset: Dataset, reported: dict, names: dict, before: date, *, covered: dict | None = None) -> Dataset:
@@ -118,7 +118,7 @@ def load_live_inputs(as_of: date) -> tuple[Dataset, dict[Scope, tuple[Decimal, s
     from backend.predictive_scans import store
 
     closed_month = as_of.replace(day=1)
-    reported, names, covered = billing_store.observed_group_costs(closed_month) if billing_store.path.is_file() else ({}, {}, {})
+    reported, names, covered = billing_store.observed_group_costs(closed_month) if billing_store.available() else ({}, {}, {})
     archived = Dataset({}, {}, 0, 0, [])
     sources = ["Azure Actual Cost sync"] if reported else []
     for coverage in sorted(ROOT.parent.glob("azure_cost_training_*_coverage.csv"), reverse=True):
@@ -135,22 +135,6 @@ def load_live_inputs(as_of: date) -> tuple[Dataset, dict[Scope, tuple[Decimal, s
     budgets = {scope: (Decimal(str(rows[scope.item_id]["budget"])), rows[scope.item_id]["budget_source"])
                for scope in dataset.series if scope.resource_group and scope.item_id in rows}
     return dataset, budgets, scan.get("forecast_start"), sources
-
-
-def load_demo_inputs(as_of: date) -> tuple[Dataset, dict[Scope, tuple[Decimal, str]], str, list[str]]:
-    end = as_of.replace(day=1)
-    days = day_range(end - timedelta(days=210), 210)
-    platform = Scope("demo", "demo-platform", "USD")
-    operations = Scope("demo", "demo-devops", "USD")
-    names = {"demo": "Sample Azure subscription"}
-    reported = {
-        platform: {day: Decimal(12 + position // 19 + (4 if day.isoweekday() <= 5 else 0))
-                   for position, day in enumerate(days)},
-        operations: {day: Decimal(6 + (4 if day.isoweekday() <= 5 else 0)) for day in days},
-    }
-    dataset = evaluation_dataset(Dataset({}, {}, 0, 0, []), reported, names, end)
-    budgets = {platform: (Decimal(650), "Sample budget"), operations: (Decimal(500), "Sample budget")}
-    return dataset, budgets, as_of.isoformat(), ["Synthetic Azure costs"]
 
 
 def publish_report(path: Path, report: dict) -> None:
@@ -176,8 +160,7 @@ def main() -> None:
         parser.error("Use at least two windows so the latest can serve as the holdout.")
 
     try:
-        inputs = load_demo_inputs if DATA_MODE == "demo" else load_live_inputs
-        dataset, budgets, budget_as_of, sources = inputs(args.as_of)
+        dataset, budgets, budget_as_of, sources = load_live_inputs(args.as_of)
         if not dataset.series:
             raise ValueError("No Azure cost history is available from completed months.")
         last_day = max(max(amounts) for amounts in dataset.series.values())
@@ -195,11 +178,11 @@ def main() -> None:
         print(f"Replaying monthly budget warnings for {len(replay_limits)} scored resource groups.", flush=True)
         replay = replay_budgets(dataset, replay_limits, last_day, models, MIN_HISTORY, MAX_CONTEXT, args.folds)
         billing_history = None
-        if DATA_MODE == "live" and BACKFILL_REPORT_PATH.is_file():
+        if BACKFILL_REPORT_PATH.is_file():
             billing_history = json.loads(BACKFILL_REPORT_PATH.read_text(encoding="utf-8"))
             if billing_history["through"] > last_day.isoformat():
                 billing_history = None
-        publish_report(report_path(DATA_MODE), {
+        publish_report(report_path(), {
             "mode": DATA_MODE, "generated_at": datetime.now(ZoneInfo("Africa/Lusaka")).isoformat(timespec="seconds"),
             "through": last_day.isoformat(), "window_count": args.folds, "min_history": MIN_HISTORY,
             "target_wape": TARGET_WAPE, "sources": sources, "chronos_revision": chronos.metadata["revision"],
@@ -208,7 +191,7 @@ def main() -> None:
         })
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"Forecast accuracy run failed: {exc}\n")
-    print(f"Published {report_path(DATA_MODE)}", flush=True)
+    print(f"Published {report_path()}", flush=True)
 
 
 if __name__ == "__main__":

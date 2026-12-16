@@ -8,12 +8,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.auth import Principal, current_user, require_operator
 from backend.database import get_db
 from backend.models import Subscription, SubscriptionEvent, utcnow
 from backend.schemas import RenewalDecisionInput
 from backend.subscription_records import (
-    billing_amount, contracts, event, event_payload, get_contract,
-    renewal_status, require_edit, serialize,
+    billing_amount, contract_scope, contracts, event, event_payload, get_contract,
+    renewal_status, require_edit, require_record_edit, serialize,
 )
 
 router = APIRouter()
@@ -48,13 +49,14 @@ def enqueue_renewals(db: Session, today: date, records: list[Subscription] | Non
 
 
 @router.post("/subscriptions/{record_id}/decision", dependencies=[Depends(require_edit)])
-def record_decision(record_id: int, payload: RenewalDecisionInput, db: Session = Depends(get_db)):
-    record = get_contract(db, record_id)
+def record_decision(record_id: int, payload: RenewalDecisionInput, db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    record = get_contract(db, record_id, user, lock=True)
+    require_record_edit(user, record)
     if record.status != "active" or record.renewal_date != payload.renewal_date:
         raise HTTPException(409, "This renewal changed. Refresh the register and try again.")
     if record.renewal_decision != payload.decision:
         db.add(event(record, "decision", {"from": record.renewal_decision, "to": payload.decision,
-                     "renewal_date": payload.renewal_date.isoformat()}))
+                     "renewal_date": payload.renewal_date.isoformat()}, user))
         record.renewal_decision = payload.decision
         record.updated_at = utcnow()
     db.commit()
@@ -62,21 +64,21 @@ def record_decision(record_id: int, payload: RenewalDecisionInput, db: Session =
 
 
 @router.get("/subscriptions/{record_id}/history")
-def history(record_id: int, db: Session = Depends(get_db)):
-    get_contract(db, record_id)
+def history(record_id: int, db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    get_contract(db, record_id, user)
     rows = db.scalars(select(SubscriptionEvent).where(SubscriptionEvent.subscription_id == record_id)
                      .order_by(SubscriptionEvent.id.desc()))
     return [event_payload(row) for row in rows]
 
 
 @router.get("/renewals/inbox")
-def inbox(db: Session = Depends(get_db)):
-    rows = db.scalars(select(SubscriptionEvent).where(SubscriptionEvent.kind == "reminder")
+def inbox(db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    rows = db.scalars(select(SubscriptionEvent).join(Subscription).where(SubscriptionEvent.kind == "reminder", contract_scope(user))
                      .order_by(SubscriptionEvent.id.desc()).limit(100))
     return [event_payload(row) for row in rows]
 
 
-@router.post("/renewals/check", dependencies=[Depends(require_edit)])
+@router.post("/renewals/check", dependencies=[Depends(require_operator), Depends(require_edit)])
 def scan_renewals(db: Session = Depends(get_db)):
     count = enqueue_renewals(db, date.today())
     db.commit()

@@ -9,7 +9,7 @@ from forecasting.data import day_range
 REPORTED_BILLING_GRACE = timedelta(days=7)
 
 
-def update_warning_review(state: dict, scan: dict, reported: dict, verified: dict, scanned_at: float, *, demo: bool = False) -> None:
+def update_warning_review(state: dict, scan: dict, reported: dict, verified: dict, scanned_at: float) -> None:
     today = date.fromisoformat(str(scan["forecast_start"]))
     month = today.replace(day=1)
     month_end = (month.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
@@ -34,10 +34,10 @@ def update_warning_review(state: dict, scan: dict, reported: dict, verified: dic
         warning.update(latest_projection=row["month_end"], latest_scanned_at=scanned_at)
 
     for warning in warnings.values():
-        _compare_billing(warning, today, reported, verified, demo)
+        _compare_billing(warning, today, reported, verified)
 
 
-def _compare_billing(warning: dict, today: date, reported: dict, verified: dict, demo: bool) -> None:
+def _compare_billing(warning: dict, today: date, reported: dict, verified: dict) -> None:
     end = date.fromisoformat(warning["month_end"])
     if today <= end:
         return
@@ -49,7 +49,7 @@ def _compare_billing(warning: dict, today: date, reported: dict, verified: dict,
     if invoice_verified:
         amounts, source = verified_amounts, "Invoice-verified Azure costs"
     elif today >= end + REPORTED_BILLING_GRACE and not (warning.get("outcome") or {}).get("invoice_verified"):
-        amounts, source = reported.get(scope_id, {}), "Sample billing" if demo else "Azure-reported costs"
+        amounts, source = reported.get(scope_id, {}), "Azure-reported costs"
         if any(day not in amounts for day in days):
             return
     else:

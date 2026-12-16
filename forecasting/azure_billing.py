@@ -15,12 +15,15 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import httpx
+from sqlalchemy import text
 
 from backend.connectors.azure_costs import AzureCostConnector
 from backend.connectors.azure_identity import AzureIdentityError, list_azure_subscriptions
+from backend.database import engine
+from backend.operational import data_directory
 from forecasting.data import Scope
 
-ROOT = Path(__file__).resolve().parents[1] / "data" / "forecasting"
+ROOT = data_directory() / "forecasting"
 BACKFILL_REPORT_PATH = ROOT / "azure_billing_backfill.json"
 LOOKBACK_DAYS = 120
 OVERLAP_DAYS = 7
@@ -69,8 +72,11 @@ class BillingStore:
     def __init__(self, path: Path):
         self.path = path
 
+    def available(self) -> bool:
+        return self.path.is_file()
+
     @contextmanager
-    def connect(self):
+    def connect(self, *, write: bool = False, snapshot: bool = False):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=15)) as conn, conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS daily_costs (
@@ -84,18 +90,23 @@ class BillingStore:
             conn.execute("""CREATE TABLE IF NOT EXISTS historical_queries (
                 subscription TEXT, name TEXT, from_day TEXT, to_day TEXT, status TEXT, row_count INTEGER,
                 PRIMARY KEY(subscription, from_day, to_day))""")
+            if write or snapshot:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
 
     def previous(self, subscription: str) -> dict:
         with self.connect() as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM refresh WHERE subscription = ?", (subscription,)).fetchone()
-            return dict(row) if row else {}
+            return self.refresh_metadata(conn, subscription)
+
+    @staticmethod
+    def refresh_metadata(conn, subscription: str) -> dict:
+        columns = ("name", "status", "attempted", "from_day", "to_day", "success_end", "initialized_start")
+        row = conn.execute(f"SELECT {', '.join(columns)} FROM refresh WHERE subscription = ?", (subscription,)).fetchone()
+        return dict(zip(columns, row)) if row else {}
 
     def record(self, subscription: str, name: str, start: date, end: date, attempted: float,
                status: str, rows: list[DailyCost] | None):
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.connect(write=True) as conn:
             previous = conn.execute("SELECT attempted, success_end, initialized_start FROM refresh WHERE subscription = ?",
                                     (subscription,)).fetchone()
             if previous and previous[0] > attempted:
@@ -108,17 +119,20 @@ class BillingStore:
                 conn.executemany("INSERT INTO daily_costs VALUES (?, ?, ?, ?, ?, ?)",
                                  ((subscription, row.day.isoformat(), row.group, row.resource_id, row.currency, str(row.amount))
                                   for row in rows))
-                conn.executemany("INSERT OR IGNORE INTO queried_days VALUES (?, ?)",
+                conn.executemany("INSERT INTO queried_days VALUES (?, ?) ON CONFLICT DO NOTHING",
                                  ((subscription, (start + timedelta(days=offset)).isoformat()) for offset in range((end - start).days)))
                 successful_end = max(successful_end or "", end.isoformat())
                 initialized_start = min(initialized_start or start.isoformat(), start.isoformat())
-            conn.execute("INSERT OR REPLACE INTO refresh VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            conn.execute("""INSERT INTO refresh VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(subscription) DO UPDATE SET name = excluded.name,
+                            status = excluded.status, attempted = excluded.attempted, from_day = excluded.from_day,
+                            to_day = excluded.to_day, success_end = excluded.success_end, initialized_start = excluded.initialized_start""",
                          (subscription, name, status, attempted, start.isoformat(), end.isoformat(), successful_end, initialized_start))
 
     def history(self, subscription: str, start: date, end: date) -> tuple[dict, dict]:
         amount_by_scope = defaultdict(lambda: defaultdict(Decimal))
         resources = defaultdict(lambda: defaultdict(Decimal))
-        with self.connect() as conn:
+        with self.connect(snapshot=True) as conn:
             conditions = (subscription, start.isoformat(), end.isoformat())
             rows = conn.execute("SELECT day, group_name, resource_id, currency, amount FROM daily_costs "
                                 "WHERE subscription = ? AND day >= ? AND day < ?", conditions).fetchall()
@@ -145,10 +159,24 @@ class BillingStore:
                 "SELECT day FROM queried_days WHERE subscription = ? AND day >= ? AND day < ?",
                 (subscription, start.isoformat(), end.isoformat()))}
 
+    def resource_group_charges(self, scope: Scope, start: date, through: date) -> tuple[dict[str, Decimal], date | None]:
+        """Sum observed charges for one resource group, including rows without a resource ID."""
+        totals = defaultdict(Decimal)
+        last_day = ""
+        with self.connect(snapshot=True) as conn:
+            rows = conn.execute(
+                "SELECT resource_id, amount, day FROM daily_costs WHERE subscription = ? AND group_name = ? "
+                "AND currency = ? AND day >= ? AND day <= ?",
+                (scope.subscription_id, scope.resource_group, scope.currency, start.isoformat(), through.isoformat()),
+            )
+            for resource_id, amount, day in rows:
+                totals[resource_id or ""] += Decimal(amount)
+                last_day = max(last_day, day)
+        return dict(totals), date.fromisoformat(last_day) if last_day else None
+
     def record_historical(self, subscription: str, name: str, start: date, end: date,
                           status: str, rows: list[DailyCost] | None) -> None:
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.connect(write=True) as conn:
             window = (subscription, start.isoformat(), end.isoformat())
             if rows is not None:
                 covered = {row[0] for row in conn.execute(
@@ -156,7 +184,7 @@ class BillingStore:
                 conn.executemany("INSERT INTO daily_costs VALUES (?, ?, ?, ?, ?, ?)",
                                  ((subscription, row.day.isoformat(), row.group, row.resource_id, row.currency, str(row.amount))
                                   for row in rows if row.day.isoformat() not in covered))
-                conn.executemany("INSERT OR IGNORE INTO queried_days VALUES (?, ?)", (
+                conn.executemany("INSERT INTO queried_days VALUES (?, ?) ON CONFLICT DO NOTHING", (
                     (subscription, (start + timedelta(days=offset)).isoformat()) for offset in range((end - start).days)
                 ))
             conn.execute("""INSERT INTO historical_queries VALUES (?, ?, ?, ?, ?, ?)
@@ -166,8 +194,7 @@ class BillingStore:
                          (subscription, name, *window[1:], status, len(rows) if rows is not None else None))
 
     def historical_coverage(self, subscription: str, start: date, end: date) -> dict:
-        with self.connect() as conn:
-            conn.execute("BEGIN")
+        with self.connect(snapshot=True) as conn:
             window = (subscription, start.isoformat(), end.isoformat())
             queried = conn.execute("SELECT COUNT(*) FROM queried_days WHERE subscription = ? AND day >= ? AND day < ?",
                                    window).fetchone()[0]
@@ -179,10 +206,9 @@ class BillingStore:
         """Return a consistent snapshot of reported costs before an exclusive cutoff."""
         totals = defaultdict(lambda: defaultdict(Decimal))
         covered = defaultdict(set)
-        with self.connect() as conn:
-            conn.execute("BEGIN")
-            names = dict(conn.execute("SELECT DISTINCT subscription, name FROM historical_queries"))
-            names.update(conn.execute("SELECT subscription, name FROM refresh"))
+        with self.connect(snapshot=True) as conn:
+            names = dict(tuple(row) for row in conn.execute("SELECT DISTINCT subscription, name FROM historical_queries"))
+            names.update(tuple(row) for row in conn.execute("SELECT subscription, name FROM refresh"))
             for subscription, day in conn.execute("SELECT subscription, day FROM queried_days WHERE day < ?", (end.isoformat(),)):
                 covered[subscription].add(date.fromisoformat(day))
             rows = conn.execute("SELECT subscription, day, group_name, currency, amount FROM daily_costs WHERE day < ?",
@@ -192,35 +218,60 @@ class BillingStore:
         return dict(totals), names, dict(covered)
 
     def coverage(self, subscriptions: list[str], start: date, end: date) -> list[dict]:
+        return self.period_snapshot(subscriptions, start, end)[0]
+
+    def charge_snapshot(self, subscriptions: list[str] | None, currency: str, start: date, end: date):
+        charges = []
+        covered = {}
+        with self.connect(snapshot=True) as conn:
+            if subscriptions is None:
+                subscriptions = [row[0] for row in conn.execute("SELECT subscription FROM refresh")]
+            for account in subscriptions:
+                window = (account, start.isoformat(), end.isoformat())
+                covered[account] = {day for day, in conn.execute(
+                    "SELECT day FROM queried_days WHERE subscription = ? AND day >= ? AND day < ?", window)}
+                charges.extend((account, day, group, resource, Decimal(amount)) for day, group, resource, amount in conn.execute(
+                    "SELECT day, group_name, resource_id, amount FROM daily_costs "
+                    "WHERE subscription = ? AND day >= ? AND day < ? AND currency = ?", (*window, currency)))
+        return charges, covered
+
+    def period_snapshot(self, subscriptions: list[str] | None, start: date, end: date) -> tuple[list[dict], dict[str, set[str]]]:
         results = []
-        with self.connect() as conn:
-            conn.row_factory = sqlite3.Row
+        covered = {}
+        with self.connect(snapshot=True) as conn:
+            if subscriptions is None:
+                subscriptions = [row[0] for row in conn.execute("SELECT subscription FROM refresh ORDER BY name")]
             for subscription in subscriptions:
-                record = conn.execute("SELECT * FROM refresh WHERE subscription = ?", (subscription,)).fetchone()
-                if record is None:
+                record = self.refresh_metadata(conn, subscription)
+                if not record:
                     continue
                 rows = conn.execute("SELECT day, currency, amount FROM daily_costs WHERE subscription = ? AND day >= ? AND day < ?",
                                     (subscription, start.isoformat(), end.isoformat())).fetchall()
-                day_count = conn.execute("SELECT COUNT(*) FROM queried_days WHERE subscription = ? AND day >= ? AND day < ?",
-                                         (subscription, start.isoformat(), end.isoformat())).fetchone()[0]
+                dates = {row[0] for row in conn.execute(
+                    "SELECT day FROM queried_days WHERE subscription = ? AND day >= ? AND day < ?",
+                    (subscription, start.isoformat(), end.isoformat()))}
+                covered[subscription] = dates
                 totals = defaultdict(Decimal)
-                for row in rows:
-                    totals[row["currency"]] += Decimal(row["amount"])
+                currency_dates = {}
+                for day, currency, amount in rows:
+                    totals[currency] += Decimal(amount)
+                    currency_dates[currency] = max(currency_dates.get(currency, ""), day)
                 results.append({"subscription_id": subscription, "subscription": record["name"], "status": record["status"],
                                 "from_date": start.isoformat(), "through_date": (end - timedelta(days=1)).isoformat(),
-                                "queried_days": day_count, "last_reported_date": max((row["day"] for row in rows), default=None),
+                                "queried_days": len(dates), "last_reported_date": max(currency_dates.values(), default=None),
                                 "last_attempt": record["attempted"], "rows": len(rows),
-                                "totals": {currency: str(amount) for currency, amount in sorted(totals.items())}})
-        return results
+                                "totals": {currency: str(amount) for currency, amount in sorted(totals.items())},
+                                "currency_dates": currency_dates})
+        return results, covered
 
     def write_csv(self, subscriptions: list[str], start: date, end: date, *, filename: str = "azure_actual_costs.csv") -> Path:
         path = self.path.with_name(filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
         sql = """SELECT day, subscription, group_name, resource_id, currency, amount FROM daily_costs
                  WHERE subscription = ? AND day >= ? AND day < ? ORDER BY day, group_name, resource_id, currency"""
-        with self.connect() as conn, NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as temporary:
-            conn.execute("BEGIN")
-            names = dict(conn.execute("SELECT DISTINCT subscription, name FROM historical_queries"))
-            names.update(conn.execute("SELECT subscription, name FROM refresh"))
+        with self.connect(snapshot=True) as conn, NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as temporary:
+            names = dict(tuple(row) for row in conn.execute("SELECT DISTINCT subscription, name FROM historical_queries"))
+            names.update(tuple(row) for row in conn.execute("SELECT subscription, name FROM refresh"))
             writer = csv.writer(temporary)
             writer.writerow(("Date", "SubscriptionId", "SubscriptionName", "ResourceGroup", "ResourceId", "BillingCurrencyCode",
                              "CostInBillingCurrency", "BillingStatus"))
@@ -284,7 +335,35 @@ def refresh_subscription(store: BillingStore, subscription: str, name: str, toda
     return store.previous(subscription)
 
 
-billing_store = BillingStore(ROOT / "azure_billing.sqlite3")
+class _PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, statement, parameters=()):
+        return self.connection.exec_driver_sql(statement.replace("?", "%s"), parameters)
+
+    def executemany(self, statement, parameters):
+        rows = list(parameters)
+        if rows:
+            self.connection.exec_driver_sql(statement.replace("?", "%s"), rows)
+
+
+class PostgresBillingStore(BillingStore):
+    def available(self) -> bool:
+        return True
+
+    @contextmanager
+    def connect(self, *, write: bool = False, snapshot: bool = False):
+        with engine.connect() as connection:
+            if snapshot:
+                connection = connection.execution_options(isolation_level="REPEATABLE READ")
+            with connection.begin():
+                if write:
+                    connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('azure-billing'))"))
+                yield _PostgresConnection(connection)
+
+
+billing_store = (PostgresBillingStore if engine.dialect.name == "postgresql" else BillingStore)(ROOT / "azure_billing.sqlite3")
 
 
 def main():

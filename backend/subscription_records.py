@@ -4,11 +4,11 @@ import os
 from datetime import date, timedelta, timezone
 from decimal import Decimal
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from backend.database import DATA_MODE
+from backend.auth import Principal, current_user
 from backend.models import Subscription, SubscriptionEvent
 
 
@@ -17,22 +17,33 @@ FINAL_DECISIONS = {"renew", "cancel", "not_applicable"}
 
 
 def can_edit() -> bool:
-    return DATA_MODE == "demo" or os.getenv("ZIG_ALLOW_LIVE_API_WRITES") == "1"
+    return any(os.getenv(key) == "1" for key in (
+        "ZIG_ALLOW_LIVE_SUBSCRIPTION_WRITES", "ZIG_ALLOW_LIVE_API_WRITES",
+    ))
 
 
-def require_edit():
+def require_edit(_user: Principal = Depends(current_user)):
     if not can_edit():
         raise HTTPException(403, "Subscription editing is disabled in this workspace.")
 
 
-def contracts(db: Session) -> list[Subscription]:
-    return list(db.scalars(select(Subscription).options(joinedload(Subscription.provider))
-                           .where(Subscription.external_account_id.is_(None))
-                           .order_by(Subscription.name, Subscription.id)))
+def contract_scope(user: Principal):
+    if "workspace" in user.scopes:
+        return Subscription.id.is_not(None)
+    if "owned" in user.scopes and user.entra_subject:
+        return Subscription.owner_subject == user.entra_subject
+    return Subscription.id.is_(None)
+
+
+def contracts(db: Session, user: Principal | None = None) -> list[Subscription]:
+    query = select(Subscription).options(joinedload(Subscription.provider)).where(Subscription.external_account_id.is_(None))
+    if user is not None:
+        query = query.where(contract_scope(user))
+    return list(db.scalars(query.order_by(Subscription.name, Subscription.id)))
 
 
 def billing_amount(record: Subscription) -> Decimal | None:
-    if record.recurring_amount is None:
+    if record.recurring_amount is None or record.pricing_basis == "usage_based":
         return None
     if record.pricing_basis == "per_seat":
         return record.recurring_amount * record.seats if record.seats else None
@@ -61,6 +72,7 @@ def iso_timestamp(value):
 def snapshot(record: Subscription) -> dict:
     return {
         "provider": record.provider.name, "name": record.name, "owner": record.owner,
+        "owner_subject": record.owner_subject, "license_key": record.license_key,
         "department": record.department, "category": record.category, "status": record.status,
         "renewal_date": record.renewal_date.isoformat() if record.renewal_date else None,
         "recurring_amount": float(record.recurring_amount) if record.recurring_amount is not None else None,
@@ -79,7 +91,8 @@ def serialize(record: Subscription, today: date) -> dict:
     if record.status != "archived":
         flags = [f"Missing {label}" for label, value in (
             ("owner", record.owner), ("renewal date", record.renewal_date),
-            ("cost", amount), ("status", record.status), ("category", record.category),
+            ("cost", True if record.pricing_basis == "usage_based" else amount),
+            ("status", record.status), ("category", record.category),
         ) if value is None or value == ""]
         if record.reviewed_at and record.reviewed_at < today - timedelta(days=REVIEW_DAYS):
             flags.append(f"Review older than {REVIEW_DAYS} days")
@@ -94,16 +107,29 @@ def serialize(record: Subscription, today: date) -> dict:
     }
 
 
-def event(record: Subscription, kind: str, details: dict) -> SubscriptionEvent:
+def event(record: Subscription, kind: str, details: dict, user: Principal | None = None) -> SubscriptionEvent:
+    actor = "Local operator"
+    if user:
+        actor = f"{user.name[:157 - len(user.id)]} ({user.id})"
     return SubscriptionEvent(subscription_id=record.id, kind=kind,
-                             actor="Demo finance" if DATA_MODE == "demo" else "Local operator", details=details)
+                             actor=actor, details=details)
 
 
-def get_contract(db: Session, record_id: int) -> Subscription:
-    record = db.get(Subscription, record_id)
-    if record is None or record.external_account_id is not None:
+def get_contract(db: Session, record_id: int, user: Principal | None = None, *, lock: bool = False) -> Subscription:
+    query = select(Subscription).where(Subscription.id == record_id, Subscription.external_account_id.is_(None))
+    if user is not None:
+        query = query.where(contract_scope(user))
+    record = db.scalar(query.with_for_update() if lock else query)
+    if record is None:
         raise HTTPException(404, "Subscription was not found.")
     return record
+
+
+def require_record_edit(user: Principal, record: Subscription):
+    if "contracts" not in user.scopes and (
+        "owned" not in user.scopes or not user.entra_subject or record.owner_subject != user.entra_subject
+    ):
+        raise HTTPException(403, "You do not have permission to edit this subscription.")
 
 
 def event_payload(row: SubscriptionEvent) -> dict:

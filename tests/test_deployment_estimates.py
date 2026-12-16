@@ -14,8 +14,7 @@ VM_INPUTS = {"sku": "Standard_D2s_v5", "region": "westeurope", "quantity": 2,
              "billable_hours_per_day": 8, "budget_id": "test-budget", "additional_to_forecast": True}
 
 
-def test_live_deployment_adds_only_future_compute_and_survives_unavailable_explanation(monkeypatch):
-    monkeypatch.setattr(estimates, "DATA_MODE", "live")
+def test_live_deployment_adds_only_future_compute_and_survives_unavailable_explanation(monkeypatch, workspace_user):
     monkeypatch.setattr(estimates, "budget_warning_report", lambda today: {
         "status": "current", "rows": [{"id": "test-budget", "currency": "USD", "projected_spend": 180,
                                       "budget": 200, "model": "Chronos-2"}],
@@ -24,9 +23,9 @@ def test_live_deployment_adds_only_future_compute_and_survives_unavailable_expla
     monkeypatch.setattr(estimates, "lookup_linux_vm_rate", lambda sku, region, today: rate)
     monkeypatch.setattr(estimates, "explain_vm_billing", lambda sku: {"status": "unavailable"})
 
-    with TestClient(app) as client:
-        response = client.post("/intelligence/deployment-estimates", json={**VM_INPUTS, "explain": True})
-        duplicate = client.post("/intelligence/deployment-estimates", json={**VM_INPUTS, "additional_to_forecast": False})
+    client = TestClient(app)
+    response = client.post("/intelligence/deployment-estimates", json={**VM_INPUTS, "explain": True})
+    duplicate = client.post("/intelligence/deployment-estimates", json={**VM_INPUTS, "additional_to_forecast": False})
 
     assert response.status_code == 200
     assert duplicate.status_code == 422
@@ -52,22 +51,32 @@ def test_price_catalog_ignores_other_billing_options(monkeypatch):
     assert rate.meter_id == "compute"
 
 
-def test_multi_meter_estimate_uses_catalog_units_and_rates(monkeypatch):
-    monkeypatch.setattr(estimates, "DATA_MODE", "demo")
-    with TestClient(app) as client:
-        catalog = client.get("/intelligence/deployment-meters", params={"region": "westeurope", "search": "Storage"}).json()
-        meters = {meter["id"]: meter for meter in catalog["meters"]}
-        assert meters["sample-blob-storage"]["unit"] == "1 GB/Month"
-        assert meters["sample-blob-writes"]["unit"] == "10K"
-        response = client.post("/intelligence/deployment-meter-estimates", json={
-            "budget_id": "demo-vm-budget", "additional_to_forecast": True,
-            "meters": [
-                {"id": "sample-blob-storage", "region": "westeurope", "search": "Storage",
-                 "units_30_days": 1000, "units_through_month_end": 400, "rate": 0},
-                {"id": "sample-blob-writes", "region": "westeurope", "search": "Storage",
-                 "units_30_days": 6, "units_through_month_end": 0},
-            ],
-        })
+def test_multi_meter_estimate_uses_catalog_units_and_rates(monkeypatch, workspace_user):
+    rates = (
+        azure_retail_prices.RetailMeter("storage", "Storage", "Blob Storage", "Hot LRS", "Storage",
+                                      "westeurope", "1 GB/Month", Decimal("0.025"), Decimal(0)),
+        azure_retail_prices.RetailMeter("writes", "Storage", "Blob Storage", "Hot LRS", "Write Operations",
+                                      "westeurope", "10K", Decimal("0.06"), Decimal(0)),
+    )
+    monkeypatch.setattr(estimates, "find_meters", lambda *_: (rates, False))
+    monkeypatch.setattr(estimates, "budget_warning_report", lambda today: {
+        "status": "current", "rows": [{"id": "test-budget", "currency": "USD", "projected_spend": 490,
+                                      "budget": 500, "model": "Chronos-2"}],
+    })
+    client = TestClient(app)
+    catalog = client.get("/intelligence/deployment-meters", params={"region": "westeurope", "search": "Storage"}).json()
+    meters = {meter["id"]: meter for meter in catalog["meters"]}
+    assert meters["storage"]["unit"] == "1 GB/Month"
+    assert meters["writes"]["unit"] == "10K"
+    response = client.post("/intelligence/deployment-meter-estimates", json={
+        "budget_id": "test-budget", "additional_to_forecast": True,
+        "meters": [
+            {"id": "storage", "region": "westeurope", "search": "Storage",
+             "units_30_days": 1000, "units_through_month_end": 400, "rate": 0},
+            {"id": "writes", "region": "westeurope", "search": "Storage",
+             "units_30_days": 6, "units_through_month_end": 0},
+        ],
+    })
 
     assert response.status_code == 200
     quote = response.json()
@@ -91,8 +100,7 @@ def test_retail_meter_identity_distinguishes_tiers_and_keeps_published_zero_rate
     assert azure_retail_prices._retail_meter({**item, "effectiveStartDate": "2027-01-01"}, "westeurope", today) is None
 
 
-def test_vm_catalog_filters_location_restrictions_and_shows_constrained_vcpus(monkeypatch):
-    monkeypatch.setattr(estimates, "DATA_MODE", "live")
+def test_vm_catalog_filters_location_restrictions_and_shows_constrained_vcpus(monkeypatch, workspace_user):
     monkeypatch.setenv("ZIG_AZURE_SUBSCRIPTION_ID", "test-subscription")
     sku = {"name": "Standard_E64-16s_v3", "resourceType": "virtualMachines", "locations": ["westeurope"],
            "capabilities": [{"name": "vCPUs", "value": "64"}, {"name": "vCPUsAvailable", "value": "16"},
@@ -100,8 +108,7 @@ def test_vm_catalog_filters_location_restrictions_and_shows_constrained_vcpus(mo
     excluded = {**sku, "name": "Standard_E64s_v3", "restrictions": [{"type": "Location", "values": ["WestEurope"]}]}
     monkeypatch.setattr(azure_vm_catalog, "_list_catalog", lambda *args: [sku, excluded])
 
-    with TestClient(app) as client:
-        response = client.get("/intelligence/deployment-catalog", params={"region": "westeurope"})
+    response = TestClient(app).get("/intelligence/deployment-catalog", params={"region": "westeurope"})
 
     assert response.status_code == 200
     assert response.json() == [{"value": "Standard_E64-16s_v3", "label": "Standard_E64-16s_v3 · 16 vCPU · 432 GiB"}]

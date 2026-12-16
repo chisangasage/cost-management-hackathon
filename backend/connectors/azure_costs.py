@@ -58,8 +58,15 @@ class AzureCostConnector(CostConnector):
     def fetch_billing_costs(self, start: date, end: date) -> list[dict]:
         return self._fetch_cost_pages(start, end, ("ResourceGroupName", "ResourceId"), "ActualCost", retry_after_limit=65)
 
+    def fetch_resource_meter_costs(self, start: date, end: date, resource_id: str, *, include_quantity: bool) -> list[dict]:
+        if not resource_id.casefold().startswith(f"/subscriptions/{self.subscription_id}/"):
+            raise ValueError("The resource ID does not belong to this subscription.")
+        return self._fetch_cost_pages(start, end, ("Meter", "Product"), "ActualCost", retry_after_limit=2,
+                                      resource_id=resource_id, include_quantity=include_quantity)
+
     def _fetch_cost_pages(self, start: date, end: date, dimensions: tuple[str, ...], cost_type: str,
-                          *, retry_after_limit: int = 12) -> list[dict]:
+                          *, retry_after_limit: int = 12, resource_id: str | None = None,
+                          include_quantity: bool = False) -> list[dict]:
         if end <= start:
             raise ValueError("end must be after start")
         token = self.token_getter(self.subscription_id)
@@ -76,6 +83,10 @@ class AzureCostConnector(CostConnector):
                 "grouping": [{"type": "Dimension", "name": dimension} for dimension in dimensions],
             },
         }
+        if resource_id:
+            body["dataset"]["filter"] = {"dimensions": {"name": "ResourceId", "operator": "In", "values": [resource_id]}}
+        if include_quantity:
+            body["dataset"]["aggregation"]["totalUsage"] = {"name": "UsageQuantity", "function": "Sum"}
         url = f"{ARM}/subscriptions/{self.subscription_id}/providers/Microsoft.CostManagement/query?api-version={COST_API_VERSION}"
         pages = []
         visited = set()
@@ -104,7 +115,7 @@ class AzureCostConnector(CostConnector):
                 raw_date = str(row[date_index])
                 usage_date = datetime.strptime(raw_date, "%Y%m%d").date() if raw_date.isdigit() else date.fromisoformat(raw_date[:10])
                 resource = str(row[resource_index] or "").lower() if resource_index is not None else ""
-                resource = resource if resource.startswith("/subscriptions/") else ""
+                resource = resource if resource.startswith(f"/subscriptions/{self.subscription_id}/") else ""
                 currency = str(row[currency_index]).upper()
                 identity = f"{self.subscription_id}:{usage_date}:{resource}:{currency}:actual"
                 source_key = "azure-query:" + hashlib.sha256(identity.encode()).hexdigest()
@@ -116,7 +127,7 @@ class AzureCostConnector(CostConnector):
         return records
 
     def fetch_inventory(self) -> list[dict]:
-        return self._resource_graph("Resources | project id, name, type, resourceGroup, subscriptionId, tags | order by id asc")
+        return self._resource_graph("Resources | project id, name, type, resourceGroup, subscriptionId, location, tags | order by id asc")
 
     def fetch_resource_groups(self) -> list[dict]:
         return self._resource_graph(
@@ -185,6 +196,8 @@ def upsert_inventory(db, subscription_id: str, subscription_name: str, rows: lis
             existing[external_id] = resource
         resource.name = str(row.get("name") or resource.name)[:512]
         resource.kind = str(row.get("type") or resource.kind)[:80]
+        if row.get("location"):
+            resource.location = str(row["location"]).strip().casefold()[:100]
         resource.project = tags.get("project") or tags.get("application")
         resource.client = tags.get("client") or tags.get("customer")
         resource.department = tags.get("department") or tags.get("costcenter") or tags.get("cost-centre")

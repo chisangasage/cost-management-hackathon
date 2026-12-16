@@ -5,7 +5,7 @@ from backend.models import ChargeLine, IngestionRun, Provider, Resource, Subscri
 from backend.schemas import ImportInput
 
 
-def import_records(db: Session, payload: ImportInput) -> dict:
+def import_records(db: Session, payload: ImportInput, *, commit: bool = True) -> dict:
     run = IngestionRun(source=payload.source, status="running", records_seen=len(payload.records))
     db.add(run)
     db.flush()
@@ -67,6 +67,9 @@ def import_records(db: Session, payload: ImportInput) -> dict:
     run.records_updated = updated
     run.status = "success"
     run.finished_at = utcnow()
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"run_id": run.id, "records_seen": len(payload.records), "records_inserted": inserted, "records_updated": updated, "unchanged": len(payload.records) - inserted - updated}
 

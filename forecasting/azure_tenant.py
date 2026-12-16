@@ -8,7 +8,7 @@ from decimal import Decimal
 import httpx
 
 from backend.connectors.azure_costs import AzureCostConnector
-from backend.connectors.azure_identity import AzureIdentityError, azure_token, list_azure_subscriptions
+from backend.connectors.azure_identity import AzureIdentityError, azure_token, expected_subscriptions, list_azure_subscriptions
 from forecasting.azure_billing import billing_store, refresh_subscription
 from forecasting.data import Scope
 from forecasting.deployment_changes import CHANGE_QUERY, parse_deployment_changes
@@ -83,4 +83,8 @@ def scan_tenant(today: date) -> list[SubscriptionScan]:
     accounts = _tenant_subscriptions()
     start = today - timedelta(days=120)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return list(pool.map(lambda account: _scan_subscription(account, start, today), accounts))
+        results = list(pool.map(lambda account: _scan_subscription(account, start, today), accounts))
+    discovered = {account[0] for account in accounts}
+    results.extend(SubscriptionScan(key, name, None, None, None, ["The Azure identity cannot see this subscription."])
+                   for key, name in expected_subscriptions().items() if key not in discovered)
+    return results

@@ -19,7 +19,7 @@ type BillingHistory = {
     first_cost_day: string | null; last_cost_day: string | null; statuses: Record<string, number> }[];
 }
 type Report = {
-  mode: 'demo' | 'live'; through: string; generated_at: string; window_count: number; min_history: number;
+  through: string; generated_at: string; window_count: number; min_history: number;
   target_wape: number; sources: string[]; scopes: Scope[];
   segments: { level: Level; currency: string; scopes: number; scored_scopes: number; holdout_wape: Errors;
     selection_wape?: number | null }[];
@@ -155,7 +155,7 @@ export function ForecastAccuracy() {
   }, [])
   return <section className="panel accuracy-panel" aria-labelledby="forecast-accuracy">
     <div className="panel-heading"><div><h2 id="forecast-accuracy">Forecast Accuracy</h2>
-      <p>{report ? `${report.mode === 'demo' ? 'Sample data' : 'Azure costs'} through ${formatDate(report.through)} · ${report.window_count} replay windows · run ${formatDate(report.generated_at.slice(0, 10))}`
+      <p>{report ? `Azure costs through ${formatDate(report.through)} · ${report.window_count} replay windows · run ${formatDate(report.generated_at.slice(0, 10))}`
         : 'Compare Chronos-2 and the 28-day spending average against historical costs.'}</p></div></div>
     {error ? <p className="notice error" role="alert">{error}</p> : report ? <AccuracyReport report={report} /> :
       <p className="empty" role="status">{report === null ? 'The first saved backtest will appear here after it runs.' : 'Loading the saved backtest…'}</p>}

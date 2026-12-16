@@ -2,18 +2,26 @@
 
 Register subscriptions, review renewals, flag incomplete records and compare active commitments. Cloud spend shows the Azure month-end forecast with its supporting inputs.
 
-## Run the hackathon demo
+The shared staging release uses ZigOS login and tenant-wide Azure collection. Follow the [Azure staging runbook](deploy/README.md) for deployment settings, provider grants, data transfer, and live acceptance. In the app, open **Integrations** to check source coverage, **Forecasts** for risk evidence and runway, and **Spend → Allocation** to export scoped totals.
+
+## Run the live workspace
+
+Configure the approved data sources, ZigOS callback, and session key using the [staging runbook](deploy/README.md). For local operation, save the live settings in the ignored `.env.live` file and run the following commands from the repository root.
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements-dev.txt
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_demo.ps1
+npm --prefix frontend ci
+npm --prefix frontend run build
+$env:ZIG_ENV_FILE = '.env.live'
+python -m alembic upgrade head
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8002 --no-access-log
 ```
 
-Open <http://127.0.0.1:8001>. The script builds the UI, migrates `zig_hackathon_demo.db` and seeds sample subscriptions and usage. Demo changes persist across restarts. The separate live profile remains local and reads MCPP data.
+Open the HTTPS workspace origin registered in ZigOS. For local operation, forward that origin to the loopback server on port 8002 using your HTTPS reverse proxy.
 
-Follow the [seven-minute demo walkthrough](docs/hackathon-demo.md) to show all four stories and review what the production judging gate still requires.
+For temporary access to live data on this computer, set `ZIG_LOCAL_ACCESS=1` in the server process and run Uvicorn with `--host 127.0.0.1 --port 8002 --no-proxy-headers`. Open `http://localhost:8002` directly. Restart without `ZIG_LOCAL_ACCESS` to require sign-in again. Hosted deployments always require ZigOS sign-in.
 
 The [team module handoff](docs/zigos-cost-management-design.html#team-modules) assigns the four work areas, their source files and the checks needed before integration.
 
@@ -49,7 +57,7 @@ Open **Cloud spend** in the local live dashboard. Forecast-based budget warnings
 
 ## Estimate a deployment before the first bill
 
-In **Cloud spend**, use **Estimate a new Azure deployment**. Choose an Azure region or **Global services**, and search by service, product, SKU or meter name. Add the meters your deployment will use, then enter expected usage in each meter’s billing unit for the first 30 days. Add separate lines for charges such as storage capacity, operations and compute. Tiered prices appear as separate options. Enter the usage you expect to bill against each selected tier. The demo runs locally with sample catalog entries, rates and a budget.
+In **Cloud spend**, use **Estimate a new Azure deployment**. Choose an Azure region or **Global services**, and search by service, product, SKU or meter name. Add the meters your deployment will use, then enter expected usage in each meter’s billing unit for the first 30 days. Add separate lines for charges such as storage capacity, operations and compute. Tiered prices appear as separate options. Enter the usage you expect to bill against each selected tier.
 
 Live mode retrieves USD pay-as-you-go rates from the [Azure Retail Prices API](https://learn.microsoft.com/rest/api/cost-management/retail-prices/azure-retail-prices). ZigOS computes the first 30 days and the added spend through month end. It spreads usage evenly over time unless you supply a month-end quantity. Select a current resource group budget and confirm the deployment adds to it to check the combined projection. Taxes, contract discounts and charges outside the selected meters are excluded. For AI billing notes, set `OPENAI_API_KEY` and a Responses API model with remote MCP and structured output in `ZIG_PRICING_LLM_MODEL`. The notes search the [Microsoft Learn MCP server](https://learn.microsoft.com/en-us/training/support/mcp-developer-reference) using the public Azure service names. ZigOS calculates estimates and budget flags locally.
 
@@ -57,7 +65,7 @@ This workflow starts from a user-entered deployment. To measure an accuracy gain
 
 ## Scan resource groups across The Zig’s Azure tenant
 
-Open **Predictive Analytics**, choose the next 7 or 30 days and select **Scan now**. Live scans use the configured Microsoft Entra service principal and discover enabled subscriptions it can read in `ZIG_AZURE_TENANT_ID`. The scan lists Azure resource groups, forecasts spend when enough billing history is available and flags projected month-end budget risks. The date and source are shown for each cost series. If Azure billing is unavailable, the scan can use a matching saved export with recent observations. The demo uses sample groups.
+Open **Predictive Analytics**, choose the next 7 or 30 days and select **Scan now**. Live scans use the configured Microsoft Entra service principal and discover enabled subscriptions it can read in `ZIG_AZURE_TENANT_ID`. The scan lists Azure resource groups, forecasts spend when enough billing history is available and flags projected month-end budget risks. The date and source are shown for each cost series. If Azure billing is unavailable, the scan can use a matching saved export with recent observations.
 
 Set `MSAI_AZURE_TENANT_ID`, `MSAI_AZURE_CLIENT_ID` and `MSAI_AZURE_CLIENT_SECRET` in ignored `.env.live` and start the live server with `ZIG_ENV_FILE=.env.live`. The service principal authenticates Azure Resource Graph, subscription discovery, cost, budget, Azure Monitor and deployment catalog reads. Azure grants access through the principal’s roles in the relevant scopes. The same credentials are used for manual and automatic scans.
 
@@ -67,11 +75,11 @@ Use the forecasting Python environment for the live server to enable its cached 
 
 ## Forecast Accuracy
 
-In **Predictive Analytics**, compare Chronos-2 with the 28-day mean on three nonoverlapping 30-day windows. The first two windows select a model by 30-day total WAPE and the latest window tests both. The report uses the historical Azure export and the local Actual Cost cache. It excludes the open billing month and requires 90 contiguous input days per window. It reports coverage, keeps currencies separate, and includes unallocated costs in subscription totals. This retrospective comparison uses the billing data currently available. Posting delays and adjustments can change live results.
+Open **Forecasts → Forecast Accuracy** to compare Chronos-2 with the 28-day mean on three nonoverlapping 30-day windows. The first two windows select a model by 30-day total WAPE and the latest window tests both. The report uses the historical Azure export and the local Actual Cost cache. It excludes the open billing month and requires 90 contiguous input days per window. It reports coverage, keeps currencies separate, and includes unallocated costs in subscription totals. This retrospective comparison uses the billing data currently available. Posting delays and adjustments can change live results.
 
 Use the backfill command to fill missing dates in closed months across the subscriptions visible to the service account. For the first operational run, request eight months to capture enough training and evaluation days. The optional 24-month run collects resource-group totals on earlier dates, retaining any resource-level rows the cache already holds. Backfill resumes from each subscription's successful dates. Successful empty responses, rejected requests, and access or rate-limit failures are reported separately. The historical CSV and coverage report are saved under `data/forecasting/azure_actual_costs_history.csv` and `data/forecasting/azure_billing_backfill.json`.
 
-Refresh the report after billing history advances. This reads local data and runs the cached model on the CPU. Set `--allow-model-download` if the pinned model is missing locally. Use `ZIG_DATA_MODE=demo` for a separate sample report.
+Refresh the report after billing history advances. This reads local data and runs the cached model on the CPU. Set `--allow-model-download` if the pinned model is missing locally.
 
 ```powershell
 $env:ZIG_ENV_FILE = '.env.live'
@@ -87,17 +95,15 @@ The budget replay applies the last scan's budget limits to completed months and 
 
 ## Validate early deployment forecasts
 
-The **New and changed deployments** panel in **Predictive Analytics** reads Azure Resource Graph for new Storage accounts and Container Apps and changes to their pricing or scaling configuration. ZigOS stores the original meter rates and usage, the pre-change 30-day baseline when available, and the combined projection for new resources. It uses Chronos-2 for the comparison when the model and at least 90 days of contiguous pre-change billing are available. If the group has no usable billing history, ZigOS compares the deployment alone against the available budget.
+Open **Forecasts → Azure forecasts → Deployments** to review Azure resources whose saved 30-day cost estimate exceeds $50 USD. Each manual or automatic scan considers previously unestimated resources. The first saved estimate is reused for the same Azure resource ID, including when additional change events appear. The watchlist keeps the billing or pricing evidence for the saved estimate.
 
-**Estimate charges** fills in the detected resource automatically. It reads the current Azure configuration and recent Azure Monitor usage, searches Microsoft Learn for billing guidance, and applies Microsoft’s retail prices to calculate 30 days of charges. The automatic estimator supports standard Blob Storage accounts and Container Apps Consumption plans. The evidence lists priced meters, observed usage and any planning assumptions or excluded charges. **Enter usage** opens the manual estimator. When Azure OpenAI is configured with access to the deployment, it can summarize the search results. The estimate uses the catalog rates directly.
+The scanner projects a 30-day cost from recent Azure-reported USD charges when at least seven consecutive days are available. For standard Blob Storage and supported Container Apps Consumption deployments, it can also calculate costs from Azure configuration, observed usage and retail rates. Automatic scans use those inputs directly and consume no language-model tokens. Resources without enough billing evidence or supported rates stay pending.
 
 The live scan and the existing daily job refresh Azure-reported Actual Cost for every enabled subscription visible to the service principal. The first run loads up to 120 complete UTC days. Daily refreshes revisit recent days to capture billing adjustments and preserve earlier costs if a request fails. **Azure billing sync** shows the result and data cutoff for each subscription. `data/forecasting/azure_actual_costs.csv` contains the local snapshot by subscription, resource group, resource and currency. Azure-reported charges can still change. To run a read-only billing refresh without generating reports or sending Teams messages, use `python -m forecasting.azure_billing` with `ZIG_ENV_FILE=.env.live`.
 
 The watchlist displays reported charges as they arrive. For accuracy scoring, set `ZIG_AZURE_ACTUAL_COST_CSV` to a complete Azure Actual Cost CSV containing the forecast period. Specify the last invoice-verified date in `ZIG_AZURE_SETTLED_THROUGH` using `YYYY-MM-DD`. The scanner scores a deployment when 30 settled resource-level days are available in the export. It also shows paired forecast error for nonoverlapping 30-day resource-group windows and reports warning lead time and false alerts when the full budget month is available. Use the exported `ResourceId` column to reconcile a deployment’s charges independently of other costs in its resource group.
 
-Store `TEAMS_WEBHOOK_URL` in the ignored `.env.live` file. The pilot displays whether the webhook is configured and keeps forecasts in the dashboard for review.
-
-For PostgreSQL, start `docker compose up -d db` and set `DATABASE_URL=postgresql+psycopg://zig:localdev@127.0.0.1:55432/zig_finops` in `.env` before running migrations and the seed. The example password is only for local development.
+For PostgreSQL, start `docker compose up -d db` and set `DATABASE_URL=postgresql+psycopg://zig:localdev@127.0.0.1:55432/zig_finops` in `.env` before running migrations. The example password is only for local development.
 
 ## API
 
@@ -146,6 +152,10 @@ The unique identity is `(provider, source_key)`; importing the same record again
 ## Import authorized costs
 
 ### Live workspace
+
+**Overview** shows month-to-date charges for the connected Azure subscriptions and any imported billing sources. It uses Azure Cost Management for successfully queried Azure dates and the local imports for gaps, keeping currencies separate. The vendor, currency and Azure subscription filters use the observed costs and registered tools in the workspace.
+
+**Subscriptions** shows connected Azure billing accounts and the Microsoft licences visible to the service account. Microsoft Graph provides [licence plans and seat counts](https://learn.microsoft.com/en-us/graph/api/subscribedsku-list?view=graph-rest-1.0). Enter your own prices, owners and renewal dates when adding a plan to the register. The add form also supports Azure DevOps, OpenAI API, Claude and custom tools. Set `ZIG_ALLOW_LIVE_SUBSCRIPTION_WRITES=1` in the local `.env.live` to enable registry and renewal edits. This flag covers subscription operations only.
 
 The manual import CLI uses the subscription configured in `.env.live` as its reference and authenticates through the live service principal. Predictive Analytics discovers subscriptions at tenant scope. Run these commands from the repository root:
 
@@ -219,11 +229,9 @@ Usage CSV columns are `provider,resource_id,date,metric,quantity,unit`. Resource
 
 The registered `ZigOS-MCPP-Intelligence` Windows task runs at 08:00 Africa/Lusaka when the signed-in Windows user session is available. It runs [run_daily.ps1](scripts/run_daily.ps1), re-fetches a seven-day MCPP window using the Azure service principal, and writes ignored JSON reports to `data/reports/` plus logs to `logs/`. It is allowed to run on battery power and starts when the machine becomes available. You can run `python -m backend.daily_job --no-sync` to rebuild reports without Azure requests. Teams delivery stays off until `TEAMS_DESTINATION_NAME`, `TEAMS_WEBHOOK_URL`, and `TEAMS_DELIVERY_VERIFIED=1` are set locally. Use `python -m backend.daily_job --no-sync --notify` to test the workflow, then check its run history and the destination chat before setting the verification flag. An HTTP 202 from the webhook confirms acceptance. Check the chat to confirm delivery. Authenticated Power Platform workflow URLs use a separate Power Automate identity. The current Teams sender requests that token through the signed-in Azure CLI account and uses the Teams webhook Adaptive Card schema. Once verified, `python -m backend.daily_job --no-sync --notify --retry-accepted` resubmits alerts accepted during a failed workflow test. The webhook can be created with a [Teams Workflows chat template](https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook?tabs=newteams%2Cdotnet). Keep the URL in `.env.live`, which is ignored by Git.
 
-## Current limits
+## Verify a live release
 
-- The forecast uses recent daily variable cost plus known future fixed charges. Its range is an empirical estimate, not a calibrated probability.
-- The original Alerts Prod workflow failed after accepting requests. The new authenticated direct workflow accepted two tests with HTTP 202, but Teams delivery is not yet verified. Scheduled Teams sending remains disabled; email delivery is not implemented.
-- The OpenAI connector has been tested with mock responses but has not been run against a live organization.
-- Invoice reconciliation, access control, outbound alert delivery, and Azure deployment require the next implementation phase and authorized accounts.
-- Live and synthetic charges use separate local databases. The live profile does not seed synthetic charges.
+- Forecast ranges reflect the empirical error on the available data. Use closed-period accuracy, warning lead time, and false-alert counts when checking forecasting targets.
+- Source health is tracked separately for Azure, Microsoft 365, Azure DevOps, OpenAI, Claude, and Teams. Confirm each source in the staging environment with its authorized credentials and verify one Teams message in its intended destination. HTTP 202 records workflow acceptance.
+- Load approved staging records and verified invoice evidence through the runbook. Every workspace requires ZigOS authentication.
 

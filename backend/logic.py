@@ -23,7 +23,8 @@ def month_bounds(day: date) -> tuple[date, date]:
     return start, next_month
 
 
-def daily_amounts(db: Session, currency: str, start: date, end: date, variable_only=False, provider: str | None = None) -> dict[date, Decimal]:
+def daily_amounts(db: Session, currency: str, start: date, end: date, variable_only=False, provider: str | None = None,
+                  subscription_id: int | None = None) -> dict[date, Decimal]:
     stmt = select(ChargeLine.usage_date, func.sum(ChargeLine.amount)).where(
         ChargeLine.currency == currency,
         ChargeLine.usage_date >= start,
@@ -33,6 +34,8 @@ def daily_amounts(db: Session, currency: str, start: date, end: date, variable_o
         stmt = stmt.where(ChargeLine.charge_type == "usage")
     if provider:
         stmt = stmt.join(Provider, Provider.id == ChargeLine.provider_id).where(Provider.name == provider)
+    if subscription_id is not None:
+        stmt = stmt.where(ChargeLine.subscription_id == subscription_id)
     return {day: amount for day, amount in db.execute(stmt.group_by(ChargeLine.usage_date))}
 
 
@@ -120,7 +123,12 @@ def forecast(db: Session, as_of: date, currency: str, provider: str | None = Non
         select(Subscription).where(Subscription.currency == currency, Subscription.status == "active", Subscription.recurring_amount.is_not(None))
     ).scalars().all()
     known_fixed = Decimal(0)
+    billed = set(db.scalars(select(Resource.external_id).join(ChargeLine, ChargeLine.resource_id == Resource.id)
+                           .where(ChargeLine.currency == currency, ChargeLine.charge_type == "recurring",
+                                  ChargeLine.usage_date >= start, ChargeLine.usage_date <= as_of)))
     for subscription in fixed_rows:
+        if subscription.license_key and subscription.license_key in billed:
+            continue
         if provider and db.scalar(select(Provider.name).where(Provider.id == subscription.provider_id)) != provider:
             continue
         if subscription.billing_cycle == "monthly" and subscription.renewal_date:
@@ -134,7 +142,7 @@ def forecast(db: Session, as_of: date, currency: str, provider: str | None = Non
     estimate = actual + known_fixed + variable_remaining
     # A conservative empirical band; expose it as an estimate, not calibrated probability.
     spread = validation["daily_p90_error"] * Decimal(len(future)) ** Decimal("0.5") if validation["backtest_samples"] >= 14 else Decimal(0)
-    budget = db.scalar(select(Budget).where(Budget.name == "All providers", Budget.currency == currency)) if provider is None else None
+    budget = db.scalar(select(Budget).where(Budget.name == (provider or "All providers"), Budget.currency == currency))
     feed_stmt = select(func.max(ChargeLine.usage_date)).where(ChargeLine.currency == currency)
     if provider:
         feed_stmt = feed_stmt.join(Provider, Provider.id == ChargeLine.provider_id).where(Provider.name == provider)
@@ -222,13 +230,14 @@ def alerts(db: Session, as_of: date, currency: str) -> list[dict]:
             detail = f"{subscription.name} renews in {days} days." if days >= 0 else f"{subscription.name} renewal decision is {-days} days overdue."
             result.append({"id": f"renewal-{subscription.id}-{subscription.renewal_date}", "severity": "info", "title": "Subscription renewal", "detail": detail})
     budget_status = resource_group_budgets(db, as_of, currency)
-    overall = budget_status["subscription_budget"]
-    if overall and overall["projected_overrun"] > 0:
+    for overall in budget_status["subscription_budgets"]:
+        if overall["projected_overrun"] <= 0:
+            continue
         result.append({"id": f"subscription-budget-{overall['subscription_id']}-{as_of:%Y-%m}-{currency}",
                        "severity": "critical" if overall["actual_month_to_date"] >= overall["budget"] else "warning",
                        "review_only": overall["actual_month_to_date"] < overall["budget"],
                        "title": "Azure subscription budget risk",
-                       "detail": f"MCPP is projected at {overall['projected_month_end']} {currency} against its {overall['budget']} {currency} Azure monthly budget. Forecast is provisional."})
+                       "detail": f"{overall['subscription']} is projected at {overall['projected_month_end']} {currency} against its {overall['budget']} {currency} Azure monthly budget."})
     for row in budget_status["groups"]:
         if row["status"] in {"projected_overrun", "over_budget"}:
             source = "Azure budget" if row["budget_source"] == "Azure" else "application fallback"
@@ -236,7 +245,7 @@ def alerts(db: Session, as_of: date, currency: str) -> list[dict]:
             detail = f"{row['resource_group']}: {projected if projected is not None else row['actual_month_to_date']} {currency} against {row['budget']} {currency} {source}."
             if row["crossing_date"]:
                 detail += f" Projected crossing: {row['crossing_date']}."
-            result.append({"id": f"rg-budget-{row['resource_group']}-{as_of:%Y-%m}-{currency}",
+            result.append({"id": f"rg-budget-{row['subscription_id']}-{row['resource_group']}-{as_of:%Y-%m}-{currency}",
                            "severity": "critical" if row["status"] == "over_budget" else "warning",
                            "review_only": row["status"] == "projected_overrun",
                            "title": "Resource group budget risk", "detail": detail})

@@ -1,8 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, formatDate, jsonRequest, money } from '../../subscriptions'
 
 type Option = { id: string; label: string }
-type DeploymentTarget = { id: string; resource: string; region: string; service: string }
+type DeploymentTarget = { id: string; resource: string; region: string | null; service: string; resource_type?: string }
 type Region = { value: string; label: string }
 type Meter = {
   id: string; service: string; product: string; sku: string; name: string; region: string;
@@ -18,7 +18,6 @@ type Estimate = {
   pricing_source: string; explanation: { status: string; note?: string; source_urls?: string[] };
 }
 
-const sampleBudget = { id: 'demo-vm-budget', label: 'Sample engineering budget' }
 const budgetLabels: Record<string, string> = {
   over_budget: 'At or over budget', near_budget: 'Near budget', within_budget: 'Within budget',
   group_forecast_unavailable: 'Group forecast unavailable',
@@ -27,34 +26,40 @@ const rate = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD'
 const meterLabel = (meter: Meter) => [meter.product, meter.sku, meter.name, meter.unit,
   ...(meter.tier_minimum > 0 ? [`tier from ${meter.tier_minimum.toLocaleString()}`] : [])].join(' · ')
 
-export function DeploymentEstimate({ demo, budgets, target, onSaved }: {
-  demo: boolean; budgets: Option[]; target?: DeploymentTarget; onSaved?: () => Promise<void>;
+export function DeploymentEstimate({ budgets, target, onSaved }: {
+  budgets: Option[]; target?: DeploymentTarget; onSaved?: () => Promise<void>;
 }) {
+  const heading = useRef<HTMLHeadingElement>(null)
+  const targetId = target?.id
   const [regions, setRegions] = useState<Region[] | null>(null)
   const [regionError, setRegionError] = useState('')
   const [regionRetry, setRegionRetry] = useState(0)
-  const [region, setRegion] = useState(target?.region ?? (demo ? 'westeurope' : ''))
-  const [search, setSearch] = useState(target?.service ?? (demo ? 'Storage' : ''))
+  const [region, setRegion] = useState(target?.region ?? '')
+  const [search, setSearch] = useState(target?.service === target?.resource_type ? '' : target?.service ?? '')
   const [matches, setMatches] = useState<SearchResult | null>(null)
   const [service, setService] = useState('')
   const [meterId, setMeterId] = useState('')
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [lines, setLines] = useState<Usage[]>([])
-  const [budgetId, setBudgetId] = useState(demo && !target ? sampleBudget.id : '')
+  const [budgetId, setBudgetId] = useState('')
   const [result, setResult] = useState<Estimate | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
+    if (targetId) heading.current?.focus()
+  }, [targetId])
+
+  useEffect(() => {
     const request = new AbortController()
     api<Region[]>('/intelligence/deployment-catalog', { signal: request.signal }).then(items => {
-      if (!request.signal.aborted) setRegions(demo ? items : [...items, { value: 'global', label: 'Global services' }])
+      if (!request.signal.aborted) setRegions([...items, { value: 'global', label: 'Global services' }])
     }).catch(error => {
       if (!request.signal.aborted) setRegionError(error.message)
     })
     return () => request.abort()
-  }, [demo, regionRetry])
+  }, [regionRetry])
 
   function clearResults() {
     setMatches(null)
@@ -119,10 +124,10 @@ export function DeploymentEstimate({ demo, budgets, target, onSaved }: {
   const regionName = (code: string) => regions?.find(option => option.value === code)?.label ?? code
 
   return <section className="panel" aria-labelledby="deployment-estimate-title">
-    <div className="panel-heading"><div><h2 id="deployment-estimate-title">{target ? `Estimate ${target.resource}` : 'Estimate a new Azure deployment'}</h2>
+    <div className="panel-heading"><div><h2 id="deployment-estimate-title" ref={heading} tabIndex={target ? -1 : undefined}>
+      {target ? `Estimate ${target.resource}` : 'Estimate a new Azure deployment'}</h2>
       <p>{target ? 'Enter the additional usage from this change. The saved forecast can be checked against settled billing.'
         : 'Find Microsoft pay-as-you-go prices, add the meters your deployment uses, and check its budget impact.'}</p></div>
-      {demo && <span className="chip">Sample rates</span>}
     </div>
     <form onSubmit={findPricing}>
       <fieldset className="form-grid estimate-fields" disabled={searching || loading}>
@@ -184,11 +189,11 @@ export function DeploymentEstimate({ demo, budgets, target, onSaved }: {
         <div className="form-grid estimate-fields estimate-budget">
           {!target && <label className="estimate-wide">Resource group budget<select value={budgetId} onChange={event => setBudgetId(event.target.value)}>
             <option value="">Estimate without a budget comparison</option>
-            {(demo ? [sampleBudget] : budgets).map(option => <option value={option.id} key={option.id}>{option.label}</option>)}
+            {budgets.map(option => <option value={option.id} key={option.id}>{option.label}</option>)}
           </select></label>}
           {(target || budgetId) && <label key={budgetId} className="estimate-wide estimate-check"><input name="incremental" type="checkbox" required />
             {target ? 'These quantities cover the additional usage from this change.' : 'This deployment adds to the selected forecast.'}</label>}
-          {!demo && <label className="estimate-wide estimate-check"><input name="explain" type="checkbox" /> Search Microsoft Learn for billing notes with AI</label>}
+          <label className="estimate-wide estimate-check"><input name="explain" type="checkbox" /> Search Microsoft Learn for billing notes with AI</label>
         </div>
         <div className="estimate-actions"><button className="button primary" type="submit">{loading ? 'Estimating…' : target ? 'Save 30-day forecast' : 'Estimate cost'}</button></div>
       </fieldset>
@@ -211,7 +216,7 @@ export function DeploymentEstimate({ demo, budgets, target, onSaved }: {
           <td><strong>{line.name}</strong><small>{line.service} · {rate.format(line.rate)} per {line.unit}</small></td>
           <td>{money(line.first_30_days, 'USD')}</td><td>{money(line.through_month_end, 'USD')}</td>
         </tr>)}</tbody></table></div>
-      <p className="method-note">{demo ? 'Sample rates' : 'USD retail rates'} apply to the selected meters. Include every charge your deployment needs. Contract discounts and tax are outside this estimate.</p>
+      <p className="method-note">USD retail rates apply to the selected meters. Include every charge your deployment needs. Contract discounts and tax are outside this estimate.</p>
       {result.explanation.note && <p className="method-note">{result.explanation.note}</p>}
       {result.explanation.status === 'unconfigured' && <p className="method-note">AI billing notes need a configured model.</p>}
       {result.explanation.status === 'unavailable' && <p className="method-note">AI billing notes are unavailable.</p>}

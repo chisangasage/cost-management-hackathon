@@ -1,5 +1,6 @@
 """Authenticate Azure management reads as the configured Entra service principal."""
 
+import json
 import os
 import time
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from uuid import UUID
 import httpx
 
 ARM = "https://management.azure.com"
+GRAPH = "https://graph.microsoft.com"
 SUBSCRIPTION_API_VERSION = "2022-12-01"
 
 
@@ -42,8 +44,9 @@ def _credentials() -> _Credentials:
 
 
 class _TokenSource:
-    def __init__(self, credentials: _Credentials):
+    def __init__(self, credentials: _Credentials, audience: str = ARM):
         self.credentials = credentials
+        self.audience = audience
         self._lock = Lock()
         self._token = ""
         self._refresh_at = 0.0
@@ -57,7 +60,7 @@ class _TokenSource:
             try:
                 response = httpx.post(
                     f"https://login.microsoftonline.com/{self.credentials.tenant_id}/oauth2/v2.0/token",
-                    data={"grant_type": "client_credentials", "scope": f"{ARM}/.default",
+                    data={"grant_type": "client_credentials", "scope": f"{self.audience}/.default",
                           "client_id": self.credentials.client_id, "client_secret": self.credentials.client_secret},
                     timeout=20,
                 )
@@ -85,13 +88,21 @@ class _TokenSource:
 
 
 @lru_cache(maxsize=2)
-def _token_source(credentials: _Credentials) -> _TokenSource:
-    return _TokenSource(credentials)
+def _token_source(credentials: _Credentials, audience: str = ARM) -> _TokenSource:
+    return _TokenSource(credentials, audience)
 
 
 def azure_token(subscription_id: str) -> str:
     UUID(subscription_id)
     return _token_source(_credentials()).get()
+
+
+def graph_token() -> str:
+    return _token_source(_credentials(), GRAPH).get()
+
+
+def service_token(audience: str) -> str:
+    return _token_source(_credentials(), audience.rstrip("/")).get()
 
 
 def safe_arm_next_link(url: str) -> str:
@@ -145,3 +156,12 @@ def azure_account(subscription_id: str) -> dict:
     if not accounts or accounts[0]["id"] != subscription_id:
         raise AzureIdentityError("The configured subscription is outside the service principal's tenant or access scope.")
     return accounts[0]
+
+
+def expected_subscriptions() -> dict[str, str]:
+    """Approved tenant inventory used to report scopes the credential cannot see."""
+    try:
+        raw = json.loads(os.getenv("ZIG_AZURE_SUBSCRIPTION_ROSTER", "{}"))
+        return {str(UUID(key)): str(name)[:160] for key, name in raw.items()}
+    except (ValueError, AttributeError, TypeError):
+        raise AzureIdentityError("The configured Azure subscription roster is invalid.") from None

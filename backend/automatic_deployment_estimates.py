@@ -9,7 +9,7 @@ import httpx
 from backend.connectors.azure_identity import ARM, AzureIdentityError, azure_token
 from backend.connectors.azure_retail_prices import RetailMeter, find_meters
 from backend.connectors.microsoft_billing_docs import search_deployment_billing
-from backend.deployment_estimates import MeterCharge, SAMPLE_METERS, quote_meter_charges
+from backend.deployment_estimates import MeterCharge, quote_meter_charges
 
 GIB = Decimal(1024) ** 3
 SECONDS_30_DAYS = Decimal(30 * 24 * 60 * 60)
@@ -170,34 +170,27 @@ def _container_quote(client: httpx.Client, path: str, resource: dict, region: st
     return lines, f"Consumption / {cpu} vCPU / {memory} GiB / {region}", notes, "Azure Container Apps Consumption plan active billing vCPU seconds GiB seconds requests free grant"
 
 
-def automatic_deployment_quote(deployment: dict, today: date, budget: dict | None, *, demo: bool) -> dict:
+def automatic_deployment_quote(deployment: dict, today: date, budget: dict | None, *, explain: bool = True) -> dict:
     service = deployment["service"]
     if service not in RESOURCE_TYPES:
         raise AutomaticEstimateError("This deployment type needs a manual price estimate.")
     try:
-        if demo:
-            meter_id = "sample-blob-storage" if service == "Storage" else "sample-container-cpu"
-            meter = next(meter for meter in SAMPLE_METERS if meter.id == meter_id)
-            charges = [MeterCharge(meter, Decimal(250 if service == "Storage" else 1000000), usage_source="Sample usage")]
-            config, notes = "Sample deployment", ["Uses sample usage and rates."]
-            evidence = {"status": "sample", "source_urls": []}
-        else:
-            kind, version = RESOURCE_TYPES[service]
-            sub = deployment["subscription_id"]
-            path = deployment["resource_id"]
-            pattern = rf"/subscriptions/{re.escape(sub)}/resourcegroups/[a-z0-9_.()\-]+/providers/{kind}/[a-z0-9_.()\-]+"
-            if not re.fullmatch(pattern, path, re.IGNORECASE):
-                raise AutomaticEstimateError("The detected Azure resource ID is outside this deployment's scope.")
-            with httpx.Client(timeout=12, headers={"Authorization": f"Bearer {azure_token(sub)}"}) as client:
-                response = client.get(ARM + path, params={"api-version": version})
-                response.raise_for_status()
-                resource = response.json()
-                region = resource["location"].lower()
-                if not re.fullmatch(r"[a-z][a-z0-9]{0,39}", region):
-                    raise AutomaticEstimateError("Azure did not return a region supported by the pricing catalog.")
-                calculate = _storage_quote if service == "Storage" else _container_quote
-                charges, config, notes, query = calculate(client, path, resource, region, today)
-            evidence = search_deployment_billing(query)
+        kind, version = RESOURCE_TYPES[service]
+        sub = deployment["subscription_id"]
+        path = deployment["resource_id"]
+        pattern = rf"/subscriptions/{re.escape(sub)}/resourcegroups/[a-z0-9_.()\-]+/providers/{kind}/[a-z0-9_.()\-]+"
+        if not re.fullmatch(pattern, path, re.IGNORECASE):
+            raise AutomaticEstimateError("The detected Azure resource ID is outside this deployment's scope.")
+        with httpx.Client(timeout=12, headers={"Authorization": f"Bearer {azure_token(sub)}"}) as client:
+            response = client.get(ARM + path, params={"api-version": version})
+            response.raise_for_status()
+            resource = response.json()
+            region = resource["location"].lower()
+            if not re.fullmatch(r"[a-z][a-z0-9]{0,39}", region):
+                raise AutomaticEstimateError("Azure did not return a region supported by the pricing catalog.")
+            calculate = _storage_quote if service == "Storage" else _container_quote
+            charges, config, notes, query = calculate(client, path, resource, region, today)
+        evidence = search_deployment_billing(query) if explain else {}
     except AzureIdentityError as exc:
         raise AutomaticEstimateError("The Azure service principal could not authenticate to read this deployment.") from exc
     except httpx.HTTPStatusError as exc:
@@ -207,6 +200,6 @@ def automatic_deployment_quote(deployment: dict, today: date, budget: dict | Non
         raise AutomaticEstimateError(f"Azure could not provide the deployment configuration or rates (HTTP {code}).") from None
     except (httpx.HTTPError, KeyError, ValueError, TypeError, InvalidOperation):
         raise AutomaticEstimateError("ZigOS could not verify this deployment's configuration or Azure prices.") from None
-    return {**quote_meter_charges(charges, today, budget, demo=demo, evidence=evidence),
+    return {**quote_meter_charges(charges, today, budget, evidence=evidence),
             "configuration": config, "assumptions": notes,
             "usage_is_assumed": any((line.usage_source or "").startswith("Planning assumption") for line in charges)}

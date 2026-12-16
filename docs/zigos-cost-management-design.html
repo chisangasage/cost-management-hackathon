@@ -351,7 +351,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <div class="meta"><span>COST-001 through COST-004</span><span><time datetime="2026-12-08">8 Dec 2026</time></span></div>
     </header>
     <nav class="toc" aria-label="Document sections">
-      <a href="#user-flow">User flow</a><a href="#data-model">Entity relationships</a><a href="#rules">Business rules</a><a href="#demo">Demo and scope</a><a href="#team-modules">Team modules</a><a href="#judging">Judging criteria</a>
+      <a href="#user-flow">User flow</a><a href="#data-model">Entity relationships</a><a href="#rules">Business rules</a><a href="#workspace">Live workspace</a><a href="#team-modules">Team modules</a><a href="#judging">Judging criteria</a>
     </nav>
 
     <section id="user-flow" class="doc-section">
@@ -550,34 +550,33 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       </div>
     </section>
 
-    <section id="demo" class="doc-section">
-      <div class="section-head"><h2>Demo and scope</h2></div>
+    <section id="workspace" class="doc-section">
+      <div class="section-head"><h2>Live workspace</h2></div>
       <div class="status-grid">
         <article class="panel card">
-          <span class="tag good">Demo walkthrough</span>
+          <h3>Release checks</h3>
           <ol class="demo-list">
             <li>Open Overview and filter commitments to Microsoft. Compare monthly and annual equivalents.</li>
-            <li>Register a sample Azure DevOps plan with per-seat pricing and a renewal within its lead time.</li>
-            <li>Open its reminder in Renewals and record a decision. Show Activity and reminders on the record.</li>
-            <li>Open flagged records, add an owner to the sample Claude Team plan and save. Show the cleared flag.</li>
+            <li>Check an approved Azure DevOps contract against its verified per-seat price and renewal date.</li>
+            <li>Open a due renewal and check its reminder and activity history.</li>
+            <li>Open a flagged contract and check the missing fields against the approved vendor record.</li>
           </ol>
         </article>
         <article class="panel card">
           <span class="tag">Workspace data</span>
-          <p>The demo includes sample Microsoft 365, Azure DevOps, OpenAI and Claude subscriptions. The separate live workspace uses authorized MCPP Azure usage, budgets and VM metrics.</p>
-          <p>Production judging requires verified company subscriptions, shared ZigOS sign-in with role permissions, and a reviewed production deployment. Vendor sync and verified Teams delivery are planned.</p>
+          <p>The workspace uses approved Azure billing, budgets and inventory across enabled tenant subscriptions. Software commitments come from connected vendors and verified company contracts.</p>
+          <p>Access requires shared ZigOS sign-in and role permissions. Vendor sync and Teams delivery require their respective connections.</p>
         </article>
       </div>
       <article class="panel card predictive">
-        <span class="tag soon">Coming soon</span>
-        <h3>Predictive AI</h3>
-        <p>Use billing and usage history to warn The Zig ahead of projected budget overruns, credit or quota exhaustion and upcoming renewal decisions. The planned alerts would show the evidence and give owners a suggested action to review.</p>
+        <h3>Predictive cost intelligence</h3>
+        <p>Review projected budget overruns, credit runway and upcoming renewal decisions using available billing and usage history. Forecasts show the underlying evidence for owner review.</p>
       </article>
     </section>
     <section id="team-modules" class="doc-section">
       <div class="section-head">
         <h2>Team modules</h2>
-        <p>One person owns each module. Everyone can start from the same code and use the sample workspace for their checks.</p>
+        <p>One person owns each module. Use the shared staging workspace with approved Zig data for release checks.</p>
         <p>This split covers the current prototype. For the next release, use the <a href="zigos-predictive-ai-build-plan.html#modules">Predictive Cost Intelligence work packages</a>.</p>
       </div>
       <div class="table-scroll panel" tabindex="0" aria-label="Four-person module ownership and acceptance checks">
@@ -600,13 +599,13 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
               <td><strong>3 · Cost dashboard and export</strong><br><code>module/cost-dashboard</code></td>
               <td>COST-003. Monthly and annual totals, filters, estimated and confirmed costs, and CSV export.</td>
               <td><code>frontend/src/features/costs/</code></td>
-              <td>Totals match the active priced records in the selected currency. Filters and CSV return the same records, with sample and estimated figures clearly identified.</td>
+              <td>Totals match the active priced records in the selected currency. Filters and CSV return the same records, with estimated commitments clearly identified.</td>
             </tr>
             <tr>
               <td><strong>4 · Cloud spend and platform</strong><br><code>module/cloud-platform</code></td>
               <td>MCPP costs, budget risks, forecast evidence and the Predictive AI roadmap. Coordinate shared integration, production access and release checks.</td>
               <td><code>frontend/src/features/cloud/</code><br><code>backend/connectors/</code>, <code>backend/logic.py</code>, <code>backend/intelligence.py</code> and the import and daily job scripts</td>
-              <td>The demo starts locally. The live view explains MCPP data freshness and budget sources. The production checklist identifies access, data and deployment requirements.</td>
+              <td>The live view explains Azure data freshness and budget sources. The production checklist identifies access, data and deployment requirements.</td>
             </tr>
           </tbody>
         </table>
@@ -641,7 +640,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <tbody>
             <tr><td><strong>AI enabled</strong></td><td>4 · Cloud and Platform, with 2 · Renewals for owner review</td><td>Cloud Spend shows a baseline forecast. Predictive AI is on the roadmap. Propose one working AI task for judging, such as an MCPP budget review brief that cites cost data and forecast assumptions and suggests a next step. Show the sources, require human approval before writes, and log tokens and response time.</td></tr>
             <tr><td><strong>Business case</strong></td><td>3 · Cost Dashboard</td><td>Time a comparable subscription review with and without ZigOS. Present the volume, time saved, review frequency and assumptions behind the annual estimate.</td></tr>
-            <tr><td><strong>User flow and interface</strong></td><td>1 · Register and 2 · Renewals, with 3 · Dashboard</td><td>The four demo flows work locally. Rehearse the production flows as Finance or Admin, a subscription owner, and a department manager, including permission and error cases.</td></tr>
+            <tr><td><strong>User flow and interface</strong></td><td>1 · Register and 2 · Renewals, with 3 · Dashboard</td><td>Verify the live flows as Finance or Admin, a subscription owner, and a department manager, including permission and error cases.</td></tr>
             <tr><td><strong>Production quality</strong></td><td>4 · Platform leads. Every owner checks their flow.</td><td>Load approved Zig records from Pascal’s list, connect shared ZigOS sign-in and enforce roles on the server. Test the deployed flows with real data, verify error messages and logs, and document rollback in the reviewed release.</td></tr>
             <tr><td><strong>Cost to run</strong></td><td>4 · Platform, with 3 · Dashboard</td><td>Bring monthly operating cost in USD at normal Zig volume and measured response time in seconds. Include hosting, storage and AI usage where applicable. State the workload used to calculate and measure them.</td></tr>
           </tbody>

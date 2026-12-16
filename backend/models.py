@@ -25,6 +25,8 @@ class Subscription(Base):
     name: Mapped[str] = mapped_column(String(160))
     external_account_id: Mapped[str | None] = mapped_column(String(160))
     owner: Mapped[str | None] = mapped_column(String(160))
+    owner_subject: Mapped[str | None] = mapped_column(String(36), index=True)
+    license_key: Mapped[str | None] = mapped_column(String(240))
     department: Mapped[str | None] = mapped_column(String(100))
     billing_cycle: Mapped[str] = mapped_column(String(30), default="monthly")
     renewal_date: Mapped[date | None] = mapped_column(Date)
@@ -54,6 +56,53 @@ class SubscriptionEvent(Base):
     dedupe_key: Mapped[str | None] = mapped_column(String(160), unique=True)
 
 
+class SessionTicket(Base):
+    __tablename__ = "session_tickets"
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(12))
+    secret: Mapped[str] = mapped_column(String)
+    expires_at: Mapped[int] = mapped_column(index=True)
+
+
+class OperationState(Base):
+    __tablename__ = "operation_state"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class SourceSnapshot(Base):
+    __tablename__ = "source_snapshots"
+    source: Mapped[str] = mapped_column(String(80), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24))
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    succeeded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class RiskRecord(Base):
+    __tablename__ = "risk_records"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    owner_subject: Mapped[str | None] = mapped_column(String(36), index=True)
+    evidence: Mapped[dict] = mapped_column(JSON)
+    version: Mapped[int] = mapped_column(default=1)
+    current: Mapped[bool] = mapped_column(Boolean, default=True)
+    decision: Mapped[str | None] = mapped_column(String(24))
+    history: Mapped[list] = mapped_column(JSON, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RenewalDelivery(Base):
+    __tablename__ = "renewal_deliveries"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    subscription_id: Mapped[int] = mapped_column(ForeignKey("subscriptions.id"), index=True)
+    recipient: Mapped[str] = mapped_column(String(160))
+    stage: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16))
+    attempts: Mapped[list] = mapped_column(JSON, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Resource(Base):
     __tablename__ = "resources"
     __table_args__ = (UniqueConstraint("provider_id", "external_id"),)
@@ -63,6 +112,7 @@ class Resource(Base):
     external_id: Mapped[str] = mapped_column(String(2048))
     name: Mapped[str] = mapped_column(String(512))
     kind: Mapped[str] = mapped_column(String(80))
+    location: Mapped[str | None] = mapped_column(String(100))
     project: Mapped[str | None] = mapped_column(String(100))
     client: Mapped[str | None] = mapped_column(String(100))
     department: Mapped[str | None] = mapped_column(String(100))

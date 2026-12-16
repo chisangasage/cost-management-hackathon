@@ -7,6 +7,16 @@ from decimal import Decimal
 from forecasting.data import day_range
 
 
+def deployment_key(deployment: dict) -> str:
+    return (deployment.get("resource_id") or deployment["id"]).casefold()
+
+
+def estimates_by_resource(deployments) -> dict[str, dict]:
+    estimated = [row for row in deployments if row.get("estimate")]
+    estimated.sort(key=lambda row: (row["estimate"]["as_of"], row.get("changed_at", "")))
+    return {deployment_key(row): row for row in estimated}
+
+
 def freeze_estimate(deployment: dict, quote: dict, today: date) -> dict:
     candidate = deployment.get("baseline") or {}
     baseline = candidate if candidate.get("as_of") == today.isoformat() and candidate.get("first_30_days") is not None else None
@@ -15,6 +25,31 @@ def freeze_estimate(deployment: dict, quote: dict, today: date) -> dict:
         "baseline": baseline, "quote": quote,
         "combined_30_days": round(baseline["first_30_days"] + quote["first_30_days"], 2) if baseline else None,
     }
+
+
+def estimate_from_billing(deployment: dict, history: dict[date, Decimal], today: date) -> dict | None:
+    """Project a resource's own USD costs from recent complete billing days."""
+    first_eligible = today - timedelta(days=37)
+    if deployment["change_type"] == "Create":
+        first_eligible = max(first_eligible, date.fromisoformat(deployment["changed_on"]) + timedelta(days=1))
+    latest = max((day for day in history if first_eligible <= day < today), default=None)
+    if latest is None or (today - latest).days > 7:
+        return None
+    days = []
+    for offset in range(30):
+        day = latest - timedelta(days=offset)
+        if day < first_eligible or day not in history:
+            break
+        days.append(day)
+    if len(days) < 7:
+        return None
+    actual = sum((history[day] for day in days), Decimal(0))
+    if actual <= 0:
+        return None
+    monthly = actual * 30 / len(days)
+    quote = {"first_30_days": float(round(monthly, 2)), "budget_comparison": None,
+             "billing_basis": {"from": days[-1], "through": latest, "days": len(days), "amount": float(round(actual, 2))}}
+    return {**freeze_estimate({}, quote, today), "automatic": True, "additional": False}
 
 
 def reconcile_forecast(deployment: dict, actuals: dict[date, Decimal]) -> dict:

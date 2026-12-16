@@ -16,36 +16,9 @@ from backend.budget_warning_report import PROJECTED_NEAR_BUDGET_RATIO, budget_wa
 from backend.connectors.azure_retail_prices import RETAIL_DOC, RetailMeter, VmRate, find_meters, lookup_linux_vm_rate
 from backend.connectors.azure_vm_catalog import REGION_PATTERN, VM_SIZE_PATTERN, list_regions, list_sizes
 from backend.connectors.microsoft_billing_docs import explain_azure_billing, explain_vm_billing
-from backend.database import DATA_MODE
 
 router = APIRouter(prefix="/intelligence", tags=["deployment estimates"])
 BILLING_DOC = "https://learn.microsoft.com/azure/virtual-machines/states-billing"
-SAMPLE_BUDGET_ID = "demo-vm-budget"
-SAMPLE_SKU = "Standard_D2s_v5"
-SAMPLE_REGION = "westeurope"
-SAMPLE_RATE = VmRate(Decimal("0.12"), "Sample Linux VM compute", None, None)
-SAMPLE_BASELINE = {"budget": 500, "projected_spend": 490, "model": "Sample cost forecast"}
-SAMPLE_REGIONS = {SAMPLE_REGION: "West Europe", "southafricanorth": "South Africa North"}
-SAMPLE_VM_SIZES = {
-    SAMPLE_REGION: {SAMPLE_SKU: ("2 vCPU · 8 GiB", SAMPLE_RATE),
-                    "Standard_D4s_v5": ("4 vCPU · 16 GiB", VmRate(Decimal("0.24"), "Sample Linux VM compute", None, None))},
-    "southafricanorth": {SAMPLE_SKU: ("2 vCPU · 8 GiB", VmRate(Decimal("0.15"), "Sample Linux VM compute", None, None))},
-}
-SAMPLE_METERS = (
-    RetailMeter("sample-blob-storage", "Storage", "Blob Storage", "Hot LRS", "Hot LRS Data Stored",
-                SAMPLE_REGION, "1 GB/Month", Decimal("0.025"), Decimal(0)),
-    RetailMeter("sample-blob-writes", "Storage", "Blob Storage", "Hot LRS", "Hot LRS Write Operations",
-                SAMPLE_REGION, "10K", Decimal("0.06"), Decimal(0)),
-    RetailMeter("sample-container-cpu", "Azure Container Apps", "Container Apps", "Consumption", "Active vCPU",
-                SAMPLE_REGION, "1 Second", Decimal("0.00003"), Decimal(0)),
-    RetailMeter("sample-sql-compute", "SQL Database", "SQL Database", "General Purpose", "Compute vCore",
-                SAMPLE_REGION, "1 Hour", Decimal("0.12"), Decimal(0)),
-    RetailMeter("sample-sa-blob-storage", "Storage", "Blob Storage", "Hot LRS", "Hot LRS Data Stored",
-                "southafricanorth", "1 GB/Month", Decimal("0.032"), Decimal(0)),
-    *(RetailMeter(f"sample-{region}-{sku.lower().replace('_', '-')}", "Virtual Machines", "Virtual Machines Dsv5 Series", sku,
-                  sku.removeprefix("Standard_").replace("_", " ") + " Linux", region, "1 Hour", rate.hourly, Decimal(0))
-      for region, sizes in SAMPLE_VM_SIZES.items() for sku, (_, rate) in sizes.items()),
-)
 MeterSearch = Annotated[str, StringConstraints(min_length=2, max_length=100, strip_whitespace=True)]
 
 
@@ -103,13 +76,9 @@ def _month_window(today: date) -> tuple[date, int]:
     return month_end, (month_end - today).days + 1
 
 
-def _budget_baseline(budget_id: str | None, today: date, demo: bool) -> dict | None:
+def _budget_baseline(budget_id: str | None, today: date) -> dict | None:
     if not budget_id:
         return None
-    if demo:
-        if budget_id != SAMPLE_BUDGET_ID:
-            raise HTTPException(409, "Select the sample resource group budget.")
-        return SAMPLE_BASELINE
     report = budget_warning_report(today)
     baseline = next((row for row in report["rows"] if row["id"] == budget_id
                      and row["projected_spend"] is not None and row["currency"] == "USD"), None)
@@ -150,12 +119,6 @@ def estimate_costs(inputs: EstimateInput, rate: VmRate, today: date, baseline: d
 
 @router.get("/deployment-catalog")
 def deployment_catalog(region: Annotated[str | None, Query(pattern=REGION_PATTERN)] = None):
-    if DATA_MODE == "demo":
-        if region is None:
-            return [{"value": code, "label": name} for code, name in SAMPLE_REGIONS.items()]
-        return [{"value": sku, "label": f"{sku} · {specs}"}
-                for sku, (specs, _) in SAMPLE_VM_SIZES.get(region, {}).items()]
-
     subscription_id = os.getenv("ZIG_AZURE_SUBSCRIPTION_ID")
     if not subscription_id:
         raise HTTPException(503, "Configure an Azure subscription to load the VM catalog.")
@@ -168,36 +131,25 @@ def deployment_catalog(region: Annotated[str | None, Query(pattern=REGION_PATTER
 @router.post("/deployment-estimates")
 def vm_deployment_estimate(inputs: EstimateInput):
     today = date.today()
-    demo = DATA_MODE == "demo"
-    baseline = _budget_baseline(inputs.budget_id, today, demo)
-    if demo:
-        sample_size = SAMPLE_VM_SIZES.get(inputs.region, {}).get(inputs.sku)
-        if sample_size is None:
-            raise HTTPException(422, "Select a VM size available in the sample region.")
-        _, rate = sample_size
-    else:
-        try:
-            rate = lookup_linux_vm_rate(inputs.sku, inputs.region, today)
-        except (httpx.HTTPError, KeyError, TypeError) as exc:
-            raise HTTPException(503, "Azure retail pricing is unavailable. Try the price lookup again.") from exc
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+    baseline = _budget_baseline(inputs.budget_id, today)
+    try:
+        rate = lookup_linux_vm_rate(inputs.sku, inputs.region, today)
+    except (httpx.HTTPError, KeyError, TypeError) as exc:
+        raise HTTPException(503, "Azure retail pricing is unavailable. Try the price lookup again.") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
-    evidence = explain_vm_billing(inputs.sku) if inputs.explain and not demo else {"status": "not_requested"}
+    evidence = explain_vm_billing(inputs.sku) if inputs.explain else {"status": "not_requested"}
     return {
-        **estimate_costs(inputs, rate, today, baseline), "sample": demo, "explanation": evidence,
+        **estimate_costs(inputs, rate, today, baseline), "explanation": evidence,
         "pricing_source": RETAIL_DOC, "billing_source": BILLING_DOC,
     }
 
 
-def _meters(region: str, search: str, today: date, demo: bool) -> tuple[tuple[RetailMeter, ...], bool]:
+def _meters(region: str, search: str, today: date) -> tuple[tuple[RetailMeter, ...], bool]:
     search = search.strip()
     if len(search) < 2:
         raise HTTPException(422, "Enter at least two characters to search Azure pricing.")
-    if demo:
-        term = search.casefold()
-        return tuple(meter for meter in SAMPLE_METERS if meter.region == region and term in
-                     f"{meter.service} {meter.product} {meter.sku} {meter.name}".casefold()), False
     try:
         return find_meters(region, search, today)
     except httpx.HTTPStatusError as exc:
@@ -212,25 +164,24 @@ def _meters(region: str, search: str, today: date, demo: bool) -> tuple[tuple[Re
 
 @router.get("/deployment-meters")
 def deployment_meters(region: Annotated[str, Query(pattern=REGION_PATTERN)], search: Annotated[str, Query(min_length=2, max_length=100)]):
-    meters, truncated = _meters(region, search, date.today(), DATA_MODE == "demo")
+    meters, truncated = _meters(region, search, date.today())
     return {"meters": [asdict(meter) for meter in meters], "truncated": truncated}
 
 
 @router.post("/deployment-meter-estimates")
 def deployment_meter_estimate(inputs: MeterEstimateInput):
     today = date.today()
-    demo = DATA_MODE == "demo"
-    baseline = _budget_baseline(inputs.budget_id, today, demo)
-    return estimate_meter_costs(inputs, today, baseline, demo=demo)
+    baseline = _budget_baseline(inputs.budget_id, today)
+    return estimate_meter_costs(inputs, today, baseline)
 
 
-def estimate_meter_costs(inputs: MeterEstimateInput, today: date, baseline: dict | None, *, demo: bool) -> dict:
+def estimate_meter_costs(inputs: MeterEstimateInput, today: date, baseline: dict | None) -> dict:
     catalogs = {}
     charges = []
     for usage in inputs.meters:
         key = (usage.region, usage.search)
         if key not in catalogs:
-            meters, _ = _meters(*key, today, demo)
+            meters, _ = _meters(*key, today)
             catalogs[key] = {meter.id: meter for meter in meters}
         meter = catalogs[key].get(usage.id)
         if meter is None:
@@ -238,11 +189,11 @@ def estimate_meter_costs(inputs: MeterEstimateInput, today: date, baseline: dict
         charges.append(MeterCharge(meter, usage.units_30_days, usage.units_through_month_end))
 
     services = sorted({charge.meter.service for charge in charges})
-    evidence = explain_azure_billing(services) if inputs.explain and not demo else {"status": "not_requested"}
-    return quote_meter_charges(charges, today, baseline, demo=demo, evidence=evidence)
+    evidence = explain_azure_billing(services) if inputs.explain else {"status": "not_requested"}
+    return quote_meter_charges(charges, today, baseline, evidence=evidence)
 
 
-def quote_meter_charges(charges: list[MeterCharge], today: date, baseline: dict | None, *, demo: bool, evidence: dict) -> dict:
+def quote_meter_charges(charges: list[MeterCharge], today: date, baseline: dict | None, *, evidence: dict) -> dict:
     month_end, days_remaining = _month_window(today)
     total = Decimal(0)
     remaining = Decimal(0)
@@ -262,4 +213,4 @@ def quote_meter_charges(charges: list[MeterCharge], today: date, baseline: dict 
     return {"lines": lines, "first_30_days": _dollars(total), "first_30_days_precise": float(total),
             "through_month_end": _dollars(remaining),
             "period_end": month_end, "budget_comparison": _compare_budget(remaining, baseline),
-            "sample": demo, "pricing_source": RETAIL_DOC, "explanation": evidence}
+            "pricing_source": RETAIL_DOC, "explanation": evidence}

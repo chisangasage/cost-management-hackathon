@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { api, formatDate, jsonRequest, money } from '../../subscriptions'
+import { TablePagination, useTablePages } from './TablePagination'
 
 export type BudgetWarning = {
   id: string; resource_group: string; subscription: string; currency: string;
@@ -20,11 +21,12 @@ function WarningOutcome({ warning }: { warning: BudgetWarning }) {
   </>
 }
 
-export function BudgetWarningReview({ warnings, onReview }: { warnings: BudgetWarning[]; onReview: (row: BudgetWarning) => void }) {
+export function BudgetWarningReview({ warnings, onReview, canOperate }: { warnings: BudgetWarning[]; onReview: (row: BudgetWarning) => void; canOperate: boolean }) {
   const [filter, setFilter] = useState('all')
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState('')
   const visible = filter === 'pending' ? warnings.filter(row => row.reviewed_at === null) : warnings
+  const pages = useTablePages(visible)
 
   async function review(row: BudgetWarning) {
     setPending(row.id)
@@ -45,23 +47,26 @@ export function BudgetWarningReview({ warnings, onReview }: { warnings: BudgetWa
       <p>Review projected overruns in ZigOS. Each warning is checked against billing after the month closes.</p></div>
       <span className="chip">Review only</span>
     </div>
-    {warnings.length > 0 && <label className="scan-filter">Show warnings<select value={filter} onChange={event => setFilter(event.target.value)}>
-      <option value="all">All warnings</option><option value="pending">Needs review</option>
-    </select></label>}
+    {warnings.length > 0 && <div className="scan-table-tools">
+      <label className="scan-filter">Show warnings<select value={filter} onChange={event => { setFilter(event.target.value); pages.reset() }}>
+        <option value="all">All warnings</option><option value="pending">Needs review</option>
+      </select></label>
+      <TablePagination {...pages.controls} />
+    </div>}
     {error && <p className="notice error" role="alert">{error}</p>}
     {visible.length ? <div className="table-scroll"><table>
       <thead><tr><th scope="col">Resource group</th><th scope="col">First warning</th><th scope="col">Latest projection</th>
         <th scope="col">Billing outcome</th><th scope="col">Review</th></tr></thead>
-      <tbody>{visible.map(row => <tr key={row.id}>
+      <tbody>{pages.rows.map(row => <tr key={row.id}>
         <td><strong>{row.resource_group}</strong><small>{row.subscription}</small><small>Month ending {formatDate(row.month_end)}</small></td>
         <td><strong>{money(row.first_projection, row.currency)}</strong><small>{formatDate(row.first_seen)} · {row.model}</small>
           <small>Billing through {formatDate(row.cost_data_through)}</small></td>
         <td>{money(row.latest_projection, row.currency)}<small>Against {money(row.budget, row.currency)} · {row.budget_source}</small></td>
         <td><WarningOutcome warning={row} /></td>
         <td>{row.reviewed_at !== null && <small>Reviewed</small>}
-          <button className="text-button" disabled={pending !== null} onClick={() => void review(row)}>
+          {canOperate && <button className="text-button" disabled={pending !== null} onClick={() => void review(row)}>
             {pending === row.id ? 'Saving…' : row.reviewed_at === null ? 'Mark reviewed' : 'Reopen'}
-          </button></td>
+          </button>}</td>
       </tr>)}</tbody>
     </table></div> : <p className="empty">{warnings.length ? 'No warnings need review.' : 'Projected overruns will appear here after a scan finds one.'}</p>}
   </section>

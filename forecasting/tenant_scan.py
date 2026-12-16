@@ -2,7 +2,7 @@
 
 import os
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 from pathlib import Path
@@ -16,9 +16,12 @@ from forecasting.azure_tenant import ScanError, SubscriptionScan, scan_tenant
 from forecasting.backtest import BASELINE_METHODS, ForecastInput, baseline
 from forecasting.budget_warnings import approved_budgets
 from forecasting.chronos import ChronosCPU
-from forecasting.data import Scope, day_range, load_dataset
+from forecasting.data import Scope, load_dataset
+from forecasting.deployment_evaluation import deployment_key
 
-DATA_ROOT = Path(__file__).resolve().parents[1] / "data"
+from backend.operational import data_directory
+
+DATA_ROOT = data_directory()
 MAX_HISTORY = 120
 MIN_HISTORY = 28
 MAX_COST_AGE = 7
@@ -152,36 +155,37 @@ def project_group(scope: Scope, amounts: dict[date, Decimal], today: date, perio
     budget_data_complete = days[0] <= start
     projected_month = float(month_to_date) + sum(point.p50 for point in projected[:month_days])
     status = "forecast_ready"
-    if budget is not None:
+    crossing = None
+    if budget is not None and budget_data_complete:
         ratio = Decimal(str(projected_month)) / budget
         if ratio >= 1:
             status = "projected_overrun"
         elif ratio >= PROJECTED_NEAR_BUDGET_RATIO:
             status = "projected_near_budget"
+        running = Decimal(0)
+        month_values = [(day, amounts[day]) for day in days if day >= start]
+        month_values.extend((origin + timedelta(days=index), Decimal(str(point.p50)))
+                            for index, point in enumerate(projected[:month_days], start=1))
+        for day, amount in month_values:
+            if day >= start:
+                running += amount
+                if running >= budget:
+                    crossing = day
+                    break
     return {**result, "status": status, "forecast": round(forecast, 2), "month_end": round(projected_month, 2),
             "model": chosen, "wape_pct": round(wape, 2) if wape is not None else None,
-            "budget_data_complete": budget_data_complete, "reported_month_to_date": float(month_to_date)}
-
-
-def _scan_demo(today: date) -> SubscriptionScan:
-    groups = [{"name": group} for group in ("demo-platform", "demo-devops", "demo-new-deployment")]
-    days = day_range(today - timedelta(days=120), 119)
-    costs = {Scope("demo", group, "USD"): {day: Decimal(rate) for day in days}
-             for group, rate in (("demo-platform", "18.25"), ("demo-devops", "7.25"))}
-    changes = [{"id": f"sample-{key}-{today:%Y-%m}", "resource_id": f"sample:{key}", "resource": key,
-                "subscription_id": "demo", "subscription": "Sample Azure subscription", "resource_group": group,
-                "service": service, "region": "westeurope", "sku": sku, "change_type": kind,
-                "changed_at": datetime.combine(today, datetime.min.time(), timezone.utc).isoformat(),
-                "changed_on": today.isoformat(), "changed_paths": []}
-               for key, group, service, sku, kind in (
-                   ("demo-blob", "demo-devops", "Storage", "Standard_LRS", "Create"),
-                   ("demo-containers", "demo-platform", "Azure Container Apps", None, "Update"),
-               )]
-    return SubscriptionScan("demo", "Sample Azure subscription", groups, costs, [], [], changes)
+            "budget_data_complete": budget_data_complete, "reported_month_to_date": float(month_to_date),
+            "crossing_date": crossing}
 
 
 def _subscription_rows(account: SubscriptionScan, archive: dict, cached: dict, today: date, period: int,
                        chronos: ChronosCPU | None) -> list[dict]:
+    drivers = defaultdict(lambda: defaultdict(Decimal))
+    for (resource, currency), amounts in account.resource_costs.items():
+        parts = resource.casefold().split("/")
+        if len(parts) > 6 and parts[3] == "resourcegroups" and parts[5] == "providers":
+            drivers[parts[4], currency][parts[6]] += sum((value for day, value in amounts.items()
+                                                        if today.replace(day=1) <= day < today), Decimal(0))
     if account.groups is None:
         return []
     live = account.costs is not None
@@ -202,9 +206,12 @@ def _subscription_rows(account: SubscriptionScan, archive: dict, cached: dict, t
             amounts = costs.get(scope, {})
             budget, budget_source = _choose_budget(scope, currencies, budgets[key], cached, account.budgets is not None)
             result = project_group(scope, amounts, today, period, budget, chronos, source_available=live or bool(amounts))
+            top = sorted(drivers[key, scope.currency].items(), key=lambda item: item[1], reverse=True)[:3]
             rows.append({**result, "id": scope.item_id, "resource_group": name, "subscription": account.name,
+                         "subscription_id": account.subscription_id,
                          "currency": scope.currency or None, "budget": float(budget) if budget else None,
-                         "budget_source": budget_source, "cost_source": _account_cost_source(account, scope, bool(amounts))})
+                         "budget_source": budget_source, "cost_source": _account_cost_source(account, scope, bool(amounts)),
+                         "top_services": [{"service": service, "cost": round(float(value), 2)} for service, value in top if value > 0]})
     return rows
 
 
@@ -224,7 +231,7 @@ def _account_cost_source(account: SubscriptionScan, scope: Scope, has_amounts: b
 
 
 def _deployment_candidates(accounts: list[SubscriptionScan], archive: dict, cached: dict, today: date,
-                           chronos: ChronosCPU | None) -> list[dict]:
+                           chronos: ChronosCPU | None, estimated_resources: frozenset[str]) -> list[dict]:
     changes = []
     for account in accounts:
         if not account.deployment_changes:
@@ -232,74 +239,79 @@ def _deployment_candidates(accounts: list[SubscriptionScan], archive: dict, cach
         costs = _account_costs(account, archive)
         currencies = {scope.currency for scope in costs}
         budgets = _monthly_budgets(account.budgets or [], today)
+        baselines = {}
         for change in account.deployment_changes:
             group = change["resource_group"].casefold()
             scope = Scope(account.subscription_id, group, "USD")
-            change_day = date.fromisoformat(change["changed_on"])
-            amounts = costs.get(scope, {})
-            before_change = {day: amount for day, amount in amounts.items() if day < min(today, change_day)}
-            budget, budget_source = _choose_budget(scope, currencies, budgets[group], cached, account.budgets is not None)
-            forecast = project_group(scope, before_change, today, 30, budget, chronos,
-                                     source_available=bool(before_change), prefer_chronos=True)
-            changes.append({**change, "scope_id": scope.item_id, "baseline": {
-                "as_of": today.isoformat(), "first_30_days": forecast["forecast"],
-                "month_end": forecast["month_end"], "model": forecast["model"],
-                "budget": float(budget) if budget is not None else None, "budget_source": budget_source,
-                "cost_data_through": forecast["cost_data_through"],
-            }})
+            if deployment_key(change) in estimated_resources:
+                changes.append({**change, "scope_id": scope.item_id})
+                continue
+            cutoff = min(today, date.fromisoformat(change["changed_on"]))
+            baseline_key = (scope, cutoff)
+            if baseline_key not in baselines:
+                before_change = {day: amount for day, amount in costs.get(scope, {}).items() if day < cutoff} if group else {}
+                budget, budget_source = (_choose_budget(scope, currencies, budgets[group], cached, account.budgets is not None)
+                                         if group else (None, None))
+                forecast = project_group(scope, before_change, today, 30, budget, chronos,
+                                         source_available=bool(before_change), prefer_chronos=True)
+                baselines[baseline_key] = {
+                    "as_of": today.isoformat(), "first_30_days": forecast["forecast"],
+                    "month_end": forecast["month_end"], "model": forecast["model"],
+                    "budget": float(budget) if budget is not None else None, "budget_source": budget_source,
+                    "cost_data_through": forecast["cost_data_through"],
+                }
+            changes.append({**change, "scope_id": scope.item_id, "baseline": baselines[baseline_key]})
     return changes
 
 
-def run_scan(today: date, period: int, *, demo: bool) -> dict:
-    accounts = [_scan_demo(today)] if demo else scan_tenant(today)
+def run_scan(today: date, period: int, *, estimated_resources: frozenset[str] = frozenset()) -> dict:
+    accounts = scan_tenant(today)
     if all(account.groups is None for account in accounts):
         issues = [f"{account.name} · {issue}" for account in accounts for issue in account.issues
                   if issue.startswith("Resource groups")]
         details = " ".join(issues)
         raise ScanError(f"The Azure service principal could not read resource group inventory. {details}".strip())
-    archive, settled = ({}, {}) if demo else _saved_costs()
+    archive, settled = _saved_costs()
     settled_resources = {}
     verified_review_costs = {}
     export_issue = None
-    if not demo:
-        try:
-            export = read_actual_export(today)
-            archive = _merge_daily(archive, export.observed)
-            settled = _merge_daily(settled, export.settled)
-            settled_resources = export.settled_resources
-            verified_review_costs = {scope.item_id: amounts for scope, amounts in export.settled.items()}
-        except (OSError, ValueError, InvalidOperation, AttributeError):
-            export_issue = "The configured Azure Actual Cost CSV could not be read. Check the path, format and settled-through date."
-        start = today - timedelta(days=MAX_HISTORY)
-        subscription_ids = [account.subscription_id for account in accounts]
-        billing_coverage = billing_store.coverage(subscription_ids, start, today)
-        try:
-            billing_store.write_csv(subscription_ids, start, today)
-        except OSError:
-            export_issue = export_issue or "The Azure billing CSV could not be replaced. Close it if it is open and run another scan."
-    else:
-        billing_coverage = []
+    try:
+        export = read_actual_export(today)
+        archive = _merge_daily(archive, export.observed)
+        settled = _merge_daily(settled, export.settled)
+        settled_resources = export.settled_resources
+        verified_review_costs = {scope.item_id: amounts for scope, amounts in export.settled.items()}
+    except (OSError, ValueError, InvalidOperation, AttributeError):
+        export_issue = "The configured Azure Actual Cost CSV could not be read. Check the path, format and settled-through date."
+    start = today - timedelta(days=MAX_HISTORY)
+    subscription_ids = [account.subscription_id for account in accounts]
+    billing_coverage = billing_store.coverage(subscription_ids, start, today)
+    try:
+        billing_store.write_csv(subscription_ids, start, today)
+    except OSError:
+        export_issue = export_issue or "The Azure billing CSV could not be replaced. Close it if it is open and run another scan."
     cached = _cached_budgets(today) if any(account.budgets is None for account in accounts) else {}
     chronos = None
-    if not demo:
-        try:
-            chronos = ChronosCPU(min(4, os.cpu_count() or 1), offline=True)
-        except (RuntimeError, OSError, ValueError):
-            pass
+    try:
+        chronos = ChronosCPU(min(4, os.cpu_count() or 1), offline=True)
+    except (RuntimeError, OSError, ValueError):
+        pass
     rows = [row for account in accounts for row in _subscription_rows(account, archive, cached, today, period, chronos)]
     priority = {"projected_overrun": 0, "projected_near_budget": 1, "forecast_ready": 2}
     rows.sort(key=lambda row: (priority.get(row["status"], 3), row["resource_group"].casefold(), row["subscription"]))
     return {
         "period": period, "forecast_start": today, "forecast_end": today + timedelta(days=period - 1),
         "groups": sum(len(account.groups or []) for account in accounts), "chronos_available": chronos is not None,
-        "azure_identity": None if demo else "service_principal",
-        "subscriptions": [{"name": account.name, "groups": len(account.groups) if account.groups is not None else None,
+        "azure_identity": "service_principal",
+        "subscriptions": [{"name": account.name, "id": account.subscription_id,
+                           "groups": len(account.groups) if account.groups is not None else None,
                            "issues": account.issues} for account in accounts],
         "rows": rows,
-        "deployment_changes": _deployment_candidates(accounts, archive, cached, today, chronos),
+        "deployment_changes": _deployment_candidates(accounts, archive, cached, today, chronos, estimated_resources),
         "pilot_actuals": {scope.item_id: amounts for scope, amounts in settled.items() if scope.resource_group},
         "pilot_reported": {scope.item_id: amounts for account in accounts for scope, amounts in (account.costs or {}).items()},
         "pilot_resource_reported": {key: days for account in accounts for key, days in account.resource_costs.items()},
+        "resource_billing_available": [account.subscription_id for account in accounts if account.billing_status == "collected"],
         "pilot_resource_settled": settled_resources,
         "warning_verified_costs": verified_review_costs,
         "billing_coverage": billing_coverage,

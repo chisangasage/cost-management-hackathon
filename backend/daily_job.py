@@ -5,24 +5,26 @@ import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
-import sys
-import time
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
-from backend.database import DATA_MODE, SessionLocal
+from backend.database import SessionLocal, verify_live_database
 from backend.intelligence import allocation, readiness, resource_group_budgets, spend_horizons
 from backend.logic import alerts, cost_summary, forecast
 from backend.models import AlertDelivery, ChargeLine, utcnow
 from backend.renewals import enqueue_renewals
 from backend.connectors.azure_identity import AzureIdentityError
-from forecasting.azure_billing import collect_tenant_billing
+from backend.connectors.software import refresh_software
+from backend.operational import business_date, data_directory, exclusive_job, state_record
+from backend.risks import refresh_risks
+from backend.teams_delivery import deliver_renewals
+from backend.tenant_sync import refresh_tenant
 
 
 def report(db, as_of: date, currency: str = "USD") -> dict:
@@ -39,7 +41,8 @@ def report(db, as_of: date, currency: str = "USD") -> dict:
     }
 
 
-def write_reports(payload: dict, root: Path = Path("data/reports")) -> list[str]:
+def write_reports(payload: dict, root: Path | None = None) -> list[str]:
+    root = root or data_directory() / "reports"
     root.mkdir(parents=True, exist_ok=True)
     day = date.fromisoformat(payload["as_of"])
     names = [f"daily-{day.isoformat()}.json", f"weekly-{day.isocalendar().year}-W{day.isocalendar().week:02d}.json", f"monthly-{day:%Y-%m}.json"]
@@ -114,52 +117,65 @@ def send_teams_alerts(db, items: list[dict], webhook_url: str, destination_name:
     return {"accepted_alerts": accepted, "already_accepted": skipped, "webhook_requests": messages}
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Refresh MCPP data and generate local intelligence reports")
-    parser.add_argument("--no-sync", action="store_true", help="Generate reports from existing data only")
-    parser.add_argument("--notify", action="store_true", help="Send unsent alerts to configured Teams workflow")
-    parser.add_argument("--retry-accepted", action="store_true", help="Resubmit previously accepted alerts after repairing a workflow")
-    parser.add_argument("--as-of", type=date.fromisoformat, default=date.today())
-    args = parser.parse_args()
-    if DATA_MODE != "live":
-        raise SystemExit("Daily job requires the separate live database")
-    subscription = os.getenv("ZIG_AZURE_SUBSCRIPTION_ID")
-    if not subscription:
-        raise SystemExit("ZIG_AZURE_SUBSCRIPTION_ID is required")
-    if not args.no_sync:
-        try:
-            billing = collect_tenant_billing(args.as_of)
-            print({"tenant_billing_csv": billing["csv"],
-                   "billing_status": {row["subscription"]: row["status"] for row in billing["coverage"]}})
-        except (AzureIdentityError, OSError, sqlite3.Error) as exc:
-            print({"tenant_billing_sync": "failed", "error": type(exc).__name__}, file=sys.stderr)
-        command = [sys.executable, "-m", "backend.import_cli", "azure", "--subscription", subscription,
-                   "--start", (args.as_of - timedelta(days=7)).isoformat(), "--end", (args.as_of + timedelta(days=1)).isoformat()]
-        for attempt in range(3):
-            cost_result = subprocess.run(command, check=False)
-            if cost_result.returncode == 0:
-                break
-            if attempt < 2:
-                time.sleep(10)
-        if cost_result.returncode == 0:
-            metric_command = [sys.executable, "-m", "backend.import_cli", "azure-metrics", "--subscription", subscription,
-                              "--start", (args.as_of - timedelta(days=7)).isoformat(), "--end", args.as_of.isoformat()]
-            metric_result = subprocess.run(metric_command, check=False)
-            if metric_result.returncode:
-                print({"azure_monitor_status": "failed", "exit_code": metric_result.returncode}, file=sys.stderr)
-    with SessionLocal() as db:
-        queued = enqueue_renewals(db, args.as_of)
-        db.commit()
-        payload = report(db, args.as_of)
+def run_daily(as_of: date, *, sync: bool = True, force: bool = False) -> dict:
+    with exclusive_job("daily-refresh") as acquired:
+        if not acquired:
+            return {"status": "already_running"}
+        with state_record("daily-job", update=True) as state:
+            state.update(status="running", started_at=utcnow().isoformat(), manual=False)
+        azure, software, delivery = [], {}, {}
+        failures = {}
+        if sync:
+            try:
+                azure = refresh_tenant(as_of, force=force)
+            except (AzureIdentityError, SQLAlchemyError, OSError, ValueError):
+                failures["azure"] = "Azure refresh could not finish."
+            try:
+                software = refresh_software(as_of)
+            except (SQLAlchemyError, OSError, ValueError):
+                failures["software"] = "Software refresh could not finish."
+        with SessionLocal() as db:
+            queued = enqueue_renewals(db, as_of)
+            db.commit()
+            payload = report(db, as_of)
         files = write_reports(payload)
-        print({"reports": files, "alerts": len(payload["alerts"]), "renewal_reminders": queued})
-        if not args.no_sync and cost_result.returncode:
-            raise SystemExit("Azure cost refresh failed after three attempts; reports use previously imported data")
+        with state_record("management-reports", update=True) as reports:
+            reports.update({period: payload for period in ("daily", "weekly", "monthly")})
+        refresh_risks(as_of)
+        if sync:
+            try:
+                delivery = deliver_renewals(as_of)
+            except (SQLAlchemyError, OSError, ValueError):
+                failures["teams"] = "Teams delivery could not finish."
+        finished = {"status": "partial" if failures or any(row["status"] != "current" for row in azure)
+                    or any(value != "current" for value in software.values()) else "completed",
+                    "finished_at": utcnow().isoformat(), "as_of": as_of.isoformat(), "azure": azure, "software": software,
+                    "reports": files, "renewal_reminders": queued, "teams": delivery, "issues": failures}
+        with state_record("daily-job", update=True) as state:
+            state.update(finished)
+        return finished
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Refresh the Zig tenant and generate intelligence reports")
+    parser.add_argument("--no-sync", action="store_true", help="Generate reports from existing data only")
+    parser.add_argument("--notify", action="store_true", help="Send the legacy digest to the approved workflow")
+    parser.add_argument("--retry-accepted", action="store_true", help="Resubmit a previously accepted legacy digest")
+    parser.add_argument("--as-of", type=date.fromisoformat, default=business_date())
+    parser.add_argument("--test-teams-recipient", help="Send one workflow test to an approved recipient")
+    args = parser.parse_args()
+    verify_live_database()
+    if args.test_teams_recipient:
+        print(deliver_renewals(args.as_of, destination_override=args.test_teams_recipient))
+        return
+    print(run_daily(args.as_of, sync=not args.no_sync))
+    if args.notify:
         webhook_url = os.getenv("TEAMS_WEBHOOK_URL")
         destination_name = os.getenv("TEAMS_DESTINATION_NAME")
-        if args.notify or (not args.no_sync and webhook_url and destination_name and os.getenv("TEAMS_DELIVERY_VERIFIED") == "1"):
-            if not webhook_url or not destination_name:
-                raise SystemExit("Set TEAMS_WEBHOOK_URL and TEAMS_DESTINATION_NAME locally before --notify")
+        if not webhook_url or not destination_name:
+            raise SystemExit("Set TEAMS_WEBHOOK_URL and TEAMS_DESTINATION_NAME before --notify")
+        with SessionLocal() as db:
+            payload = report(db, args.as_of)
             print(send_teams_alerts(db, payload["alerts"], webhook_url, destination_name, retry_accepted=args.retry_accepted))
 
 

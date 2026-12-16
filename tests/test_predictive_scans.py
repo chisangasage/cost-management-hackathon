@@ -67,22 +67,17 @@ def test_month_projection_bridges_billing_lag_but_period_starts_today():
     assert row["status"] == "projected_overrun"
 
 
-def test_forecast_accuracy_only_serves_the_current_modes_report(tmp_path, monkeypatch):
+def test_forecast_accuracy_only_serves_live_reports(tmp_path, monkeypatch):
     path = tmp_path / "accuracy.json"
-    monkeypatch.setattr(predictive_scans, "DATA_MODE", "demo")
-    monkeypatch.setattr(predictive_scans, "report_path", lambda mode: path)
+    monkeypatch.setattr(predictive_scans, "report_path", lambda: path)
     assert predictive_scans.forecast_accuracy() == {"report": None}
-    path.write_text('{"mode":"live","scopes":[]}', encoding="utf-8")
+    path.write_text('{"mode":"demo","scopes":[]}', encoding="utf-8")
     with pytest.raises(HTTPException) as error:
         predictive_scans.forecast_accuracy()
     assert error.value.status_code == 503
-    path.write_text('{"mode":"demo","scopes":[]}', encoding="utf-8")
-    assert predictive_scans.forecast_accuracy() == {"report": {"mode": "demo", "scopes": []}}
     latest = tmp_path / "backfill.json"
     latest.write_text('{"subscriptions":[],"months":24}', encoding="utf-8")
     monkeypatch.setattr(predictive_scans, "BACKFILL_REPORT_PATH", latest)
-    assert "billing_history" not in predictive_scans.forecast_accuracy()["report"]
-    monkeypatch.setattr(predictive_scans, "DATA_MODE", "live")
     path.write_text('{"mode":"live","scopes":[],"billing_history":{"months":8}}', encoding="utf-8")
     assert predictive_scans.forecast_accuracy()["report"]["billing_history"]["months"] == 24
 

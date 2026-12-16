@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from backend.connectors import azure_identity
+from backend.connectors.microsoft_licenses import read_licenses
 from forecasting.azure_tenant import _tenant_subscriptions
 
 
@@ -60,3 +61,28 @@ def test_missing_or_cross_tenant_service_credentials_fail_closed(monkeypatch):
     monkeypatch.setenv("ZIG_AZURE_TENANT_ID", OTHER_TENANT)
     with pytest.raises(azure_identity.AzureIdentityError, match="different tenant"):
         azure_identity.azure_token(SUBSCRIPTION)
+
+
+def test_graph_licences_read_seats_and_never_forward_the_token_to_other_hosts():
+    requests = []
+    next_page = "https://graph.microsoft.com/v1.0/subscribedSkus?$skiptoken=page2"
+
+    def response_for(request):
+        requests.append(request)
+        assert request.url.host == "graph.microsoft.com"
+        assert request.headers["Authorization"] == "Bearer graph-token"
+        if request.url.params.get("$skiptoken"):
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(200, json={"value": [{"id": "sku-row", "skuPartNumber": "SPB", "consumedUnits": 4,
+                                                  "prepaidUnits": {"enabled": 5}, "capabilityStatus": "Enabled"}],
+                                         "@odata.nextLink": next_page})
+
+    with httpx.Client(transport=httpx.MockTransport(response_for)) as client:
+        assert read_licenses(client, "graph-token") == [{"id": "sku-row", "sku": "SPB", "name": "Microsoft 365 Business Premium",
+                                                        "enabled": 5, "assigned": 4, "status": "Enabled"}]
+        assert len(requests) == 2
+        requests.clear()
+        next_page = "https://example.com/v1.0/subscribedSkus"
+        with pytest.raises(ValueError, match="invalid licence page"):
+            read_licenses(client, "graph-token")
+        assert len(requests) == 1

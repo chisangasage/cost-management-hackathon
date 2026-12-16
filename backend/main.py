@@ -1,48 +1,77 @@
 import os
+import csv
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from alembic.script import ScriptDirectory
 
-from backend.budget_warning_report import EMPTY_REPORT, budget_warning_report
-from backend.database import DATA_MODE, get_db
+from backend.auth import Principal, current_user, require_integrations, require_workspace, router as auth_router, settings as auth_settings
+from backend.budget_warning_report import budget_warning_report
+from backend.database import DATA_MODE, get_db, verify_live_database
 from backend.deployment_estimates import router as deployment_estimates_router
 from backend.ingest import import_records
+from backend.integrations import router as integration_router
 from backend.intelligence import allocation, client_onboarding_scenario, credit_runway, readiness as intelligence_readiness, resource_group_budgets, resource_usage_forecast, spend_horizons
 from backend.logic import alerts, anomalies, cost_summary, forecast, latest_date, money, recommendations
 from backend.models import Budget, ChargeLine, IngestionRun, Provider, Resource
 from backend.predictive_scans import router as predictive_scans_router
 from backend.schemas import BudgetInput, ImportInput
 from backend.renewals import router as renewal_router
+from backend.operational import business_date
+from backend.risks import router as risk_router
 from backend.subscription_records import can_edit
 from backend.subscriptions import router as subscription_router
+from backend.workspace_spend import router as workspace_spend_router
 
-app = FastAPI(title="The Zig Resource Intelligence", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")],
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["Content-Type"],
-)
+@asynccontextmanager
+async def lifespan(_app):
+    verify_live_database()
+    yield
+
+
+app = FastAPI(title="The Zig Resource Intelligence", version="0.2.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+business = APIRouter(dependencies=[Depends(require_workspace)])
+release_revision = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "migrations")).get_current_head()
+app.include_router(auth_router)
 app.include_router(subscription_router)
 app.include_router(renewal_router)
-app.include_router(deployment_estimates_router)
-app.include_router(predictive_scans_router)
+app.include_router(integration_router)
+app.include_router(risk_router)
+app.include_router(deployment_estimates_router, dependencies=[Depends(require_workspace)])
+app.include_router(predictive_scans_router, dependencies=[Depends(require_workspace)])
+app.include_router(workspace_spend_router, dependencies=[Depends(require_workspace)])
+
+
+@app.middleware("http")
+async def response_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def report_date(db: Session, requested: date | None) -> date:
-    return requested or date.today()
+    return requested or business_date()
 
 
 def require_live_write_enabled():
-    if DATA_MODE == "live" and os.getenv("ZIG_ALLOW_LIVE_API_WRITES") != "1":
-        raise HTTPException(403, "Live API writes are disabled; use the authorized import CLI")
+    if os.getenv("ZIG_ALLOW_LIVE_API_WRITES") != "1":
+        raise HTTPException(403, "API writes are disabled. Use the authorized import CLI.")
+
+
+def budget_writes_enabled() -> bool:
+    return any(os.getenv(key) == "1" for key in ("ZIG_ALLOW_LIVE_BUDGET_WRITES", "ZIG_ALLOW_LIVE_API_WRITES"))
 
 
 @app.get("/health")
@@ -53,61 +82,91 @@ def health():
 @app.get("/ready")
 def ready(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
+    if os.getenv("ZIG_HOSTED") == "1":
+        auth_settings()
+        if not db.scalar(text("SELECT 1 FROM alembic_version WHERE version_num = :head"), {"head": release_revision}):
+            raise HTTPException(503, "Apply the Cost Management database migrations.")
     return {"status": "ready"}
 
 
 @app.get("/meta")
-def meta(db: Session = Depends(get_db)):
-    latest = latest_date(db)
-    return {"data_mode": DATA_MODE, "can_edit": can_edit(), "latest_cost_date": latest.isoformat() if latest else None, "providers": db.scalars(select(Provider.name).order_by(Provider.name)).all(), "currencies": db.scalars(select(ChargeLine.currency).distinct().order_by(ChargeLine.currency)).all()}
+def meta(db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    workspace = "workspace" in user.scopes
+    latest = latest_date(db) if workspace else None
+    return {"data_mode": DATA_MODE, "can_edit": can_edit() and "contracts" in user.scopes,
+            "can_edit_owned": can_edit() and "owned" in user.scopes and bool(user.entra_subject),
+            "can_edit_budget": budget_writes_enabled() and "contracts" in user.scopes,
+            "latest_cost_date": latest.isoformat() if latest else None,
+            "providers": db.scalars(select(Provider.name).order_by(Provider.name)).all() if workspace else [],
+            "currencies": db.scalars(select(ChargeLine.currency).distinct().order_by(ChargeLine.currency)).all() if workspace else []}
 
 
-@app.get("/costs/summary")
+@business.get("/costs/summary")
 def costs_summary(as_of: date | None = None, currency: str = "USD", db: Session = Depends(get_db)):
     return cost_summary(db, report_date(db, as_of), currency.upper())
 
 
-@app.get("/forecasts")
+@business.get("/forecasts")
 def forecasts(as_of: date | None = None, currency: str = "USD", provider: str | None = None, db: Session = Depends(get_db)):
     return forecast(db, report_date(db, as_of), currency.upper(), provider=provider)
 
 
-@app.get("/forecasts/horizons")
+@business.get("/forecasts/horizons")
 def forecast_horizons(as_of: date | None = None, currency: str = "USD", provider: str | None = None, db: Session = Depends(get_db)):
     return spend_horizons(db, report_date(db, as_of), currency.upper(), provider)
 
 
-@app.get("/credits/runway")
+@business.get("/credits/runway")
 def credits_runway(as_of: date | None = None, db: Session = Depends(get_db)):
     return credit_runway(db, report_date(db, as_of))
 
 
-@app.get("/intelligence/readiness")
+@business.get("/intelligence/readiness")
 def readiness_details(db: Session = Depends(get_db)):
     return intelligence_readiness(db)
 
 
 @app.get("/costs/allocation")
-def costs_allocation(dimension: str = "project", as_of: date | None = None, currency: str = "USD", db: Session = Depends(get_db)):
+def costs_allocation(dimension: str = "project", as_of: date | None = None, currency: str = "USD",
+                     db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    departments = None
+    if "workspace" not in user.scopes:
+        if "departments" not in user.scopes or dimension != "department":
+            raise HTTPException(403, "Department allocation is the only cost view available for this role.")
+        departments = user.departments
     try:
-        return allocation(db, report_date(db, as_of), currency.upper(), dimension)
+        return allocation(db, report_date(db, as_of), currency.upper(), dimension, departments=departments)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
 
-@app.get("/budgets/resource-groups")
+@app.get("/costs/allocation.csv")
+def download_allocation(dimension: str = "project", as_of: date | None = None, currency: str = "USD",
+                        db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    result = costs_allocation(dimension, as_of, currency, db, user)
+    output = StringIO()
+    writer = csv.writer(output)
+    writer.writerow(("group", "amount", "currency", "charge_count"))
+    for row in result["groups"]:
+        name = row["name"]
+        if name.lstrip().startswith(("=", "+", "-", "@")) or name.startswith(("\t", "\r", "\n")):
+            name = "'" + name
+        writer.writerow((name, row["amount"], result["currency"], row["charge_count"]))
+    return Response(output.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=cost-allocation.csv"})
+
+
+@business.get("/budgets/resource-groups")
 def budgets_resource_groups(as_of: date | None = None, currency: str = "USD", db: Session = Depends(get_db)):
     return resource_group_budgets(db, report_date(db, as_of), currency.upper())
 
 
-@app.get("/intelligence/budget-warnings")
+@business.get("/intelligence/budget-warnings")
 def budget_warnings():
-    if DATA_MODE != "live":
-        return EMPTY_REPORT
     return budget_warning_report(date.today())
 
 
-@app.get("/usage/forecast")
+@business.get("/usage/forecast")
 def usage_forecast(resource_id: str, metric: str, unit: str, as_of: date | None = None, db: Session = Depends(get_db)):
     try:
         return resource_usage_forecast(db, report_date(db, as_of), resource_id, metric, unit)
@@ -115,7 +174,7 @@ def usage_forecast(resource_id: str, metric: str, unit: str, as_of: date | None 
         raise HTTPException(404, str(exc)) from exc
 
 
-@app.get("/scenarios/client-onboarding")
+@business.get("/scenarios/client-onboarding")
 def onboarding_scenario(daily_variable: Decimal = Decimal(0), monthly_fixed: Decimal = Decimal(0), one_time: Decimal = Decimal(0), months: int = 6, currency: str = "USD", as_of: date | None = None):
     try:
         return client_onboarding_scenario(as_of or date.today(), daily_variable, monthly_fixed, one_time, months, currency.upper())
@@ -123,22 +182,22 @@ def onboarding_scenario(daily_variable: Decimal = Decimal(0), monthly_fixed: Dec
         raise HTTPException(422, str(exc)) from exc
 
 
-@app.get("/recommendations")
+@business.get("/recommendations")
 def get_recommendations(as_of: date | None = None, currency: str = "USD", db: Session = Depends(get_db)):
     return recommendations(db, report_date(db, as_of), currency.upper())
 
 
-@app.get("/alerts")
+@business.get("/alerts")
 def get_alerts(as_of: date | None = None, currency: str = "USD", db: Session = Depends(get_db)):
     return alerts(db, report_date(db, as_of), currency.upper())
 
 
-@app.get("/anomalies")
+@business.get("/anomalies")
 def get_anomalies(as_of: date | None = None, currency: str = "USD", db: Session = Depends(get_db)):
     return anomalies(db, report_date(db, as_of), currency.upper())
 
 
-@app.get("/resources")
+@business.get("/resources")
 def resources(provider: str | None = None, department: str | None = None, currency: str = "USD", as_of: date | None = None, db: Session = Depends(get_db)):
     day = report_date(db, as_of)
     stmt = select(Resource, Provider.name).join(Provider, Provider.id == Resource.provider_id)
@@ -155,9 +214,10 @@ def resources(provider: str | None = None, department: str | None = None, curren
     return result
 
 
-@app.post("/budgets")
-def upsert_budget(payload: BudgetInput, db: Session = Depends(get_db)):
-    require_live_write_enabled()
+@business.post("/budgets")
+def upsert_budget(payload: BudgetInput, db: Session = Depends(get_db), user: Principal = Depends(current_user)):
+    if not budget_writes_enabled() or "contracts" not in user.scopes:
+        raise HTTPException(403, "Budget editing is disabled in this workspace.")
     currency = payload.currency.upper()
     budget = db.scalar(select(Budget).where(Budget.name == payload.name, Budget.currency == currency))
     if budget is None:
@@ -170,22 +230,27 @@ def upsert_budget(payload: BudgetInput, db: Session = Depends(get_db)):
     return {"id": budget.id, "monthly_limit": money(budget.monthly_limit), "currency": currency}
 
 
-@app.post("/imports")
+@business.post("/imports", dependencies=[Depends(require_integrations)])
 def import_charges(payload: ImportInput, db: Session = Depends(get_db)):
     require_live_write_enabled()
     try:
         return import_records(db, payload)
-    except Exception as exc:
+    except (ValueError, ArithmeticError) as exc:
         db.rollback()
-        raise HTTPException(400, f"Import failed: {exc}") from exc
+        raise HTTPException(400, "Import could not be validated.") from exc
 
 
-@app.get("/imports")
+@business.get("/imports")
 def import_runs(db: Session = Depends(get_db)):
     rows = db.scalars(select(IngestionRun).order_by(IngestionRun.id.desc()).limit(20)).all()
     return [{"id": row.id, "source": row.source, "status": row.status, "records_seen": row.records_seen, "records_inserted": row.records_inserted, "records_updated": row.records_updated, "started_at": row.started_at.isoformat(), "finished_at": row.finished_at.isoformat() if row.finished_at else None} for row in rows]
 
 
+app.include_router(business)
 frontend_build = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 if (frontend_build / "index.html").is_file():
+    @app.get("/auth/callback", include_in_schema=False)
+    def auth_callback():
+        return FileResponse(frontend_build / "index.html", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
     app.mount("/", StaticFiles(directory=frontend_build, html=True), name="dashboard")
